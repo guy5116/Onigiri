@@ -22,7 +22,9 @@ from onigiri import fsio
 from onigiri.ctx import Ctx, Runner
 from onigiri.errors import OnigiriError
 from onigiri.stage import Stage
+from onigiri.targets import noctalia
 from onigiri.targets.base import HEADER, Problem, Sources, Target
+from onigiri.targets.terminals import note_below, stay_below
 from onigiri.theme import Theme
 
 INTERFACE = "org.gnome.desktop.interface"
@@ -172,7 +174,9 @@ class Gtk(Target):
                                    "Delete it and apply again to change that.")
                 continue
             stage.write(self._own(stage.ctx, version), stylesheet(theme, version))
+            stay_below(stage, css, "colours", r'^@import url\("noctalia\.css"\);')
             stage.set_block(css, "colours", '@import url("onigiri.css");', comment="/*")
+            note_below(stage, css, "colours", r"^[ \t]*(@import\b[^;\n]*|@define-color\b[^;\n]*)")
         self._settings(theme, stage)
 
     def _settings(self, theme: Theme, stage: Stage) -> None:
@@ -235,22 +239,23 @@ def named_colors(theme: Theme) -> dict[str, dict[str, str]]:
     background, surface, overlay, text = (theme[f"colors.{name}"] for name in ("background", "surface", "overlay", "text"))
     between = c.mix(background, surface, 0.5)
     shade, line = (0.36, _rgba(text, 0.1)) if theme.dark else (0.1, _rgba(text, 0.12))
-    ends = sorted((background, text), key=c.luminance)
+    grounds = (background, between, surface, overlay)  # coloured text may stand on any of these
 
-    def status(name: str, color: str) -> dict[str, str]:
+    def status(name: str, role: str) -> dict[str, str]:
         """The colour as text, as a filled area, and the text on that."""
-        on = theme["colors.accent_text"] if name == "accent" else c.readable_on(color, *ends)
-        return {f"{name}_color": c.ensure_contrast(color, background, 4.5), f"{name}_bg_color": color,
-                f"{name}_fg_color": on if c.contrast(on, color) >= 3 else c.readable_on(color)}
+        color = theme[f"colors.{role}"]
+        return {f"{name}_color": theme.readable(f"colors.{role}", *grounds), f"{name}_bg_color": color,
+                f"{name}_fg_color": theme.ink(color)}
 
     def area(name: str, fill: str, **more: str) -> dict[str, str]:
-        return {f"{name}_bg_color": fill, f"{name}_fg_color": text, **{f"{name}_{k}_color": v for k, v in more.items()}}
+        return {f"{name}_bg_color": fill, f"{name}_fg_color": theme.readable("colors.text", fill),
+                **{f"{name}_{k}_color": v for k, v in more.items()}}
 
     dark = _rgba("#000000", shade)
     return {
-        "accent": status("accent", theme["colors.accent"]),
-        "good, careful, bad": {**status("success", theme["colors.success"]), **status("warning", theme["colors.warning"]),
-                               **status("error", theme["colors.error"]), **status("destructive", theme["colors.error"])},
+        "accent": status("accent", "accent"),
+        "good, careful, bad": {**status("success", "success"), **status("warning", "warning"), **status("error", "error"),
+                               **status("destructive", "error")},
         "windows": {**area("window", background), **area("view", between),
                     **area("headerbar", background, border=text, backdrop=background, shade=dark, darker_shade=dark)},
         "sidebars": {**area("sidebar", surface, backdrop=between, border=line, shade=dark),
@@ -469,8 +474,10 @@ class Qt(Target):
         return b"[Colors:" in (fsio.read_bytes(self._kde(ctx)) or b"")
 
     def detect(self, ctx: Ctx) -> str | None:
-        if ctx.has(*self.TOOLS) or self._uses_kde_colors(ctx):
+        if ctx.has(*self.TOOLS):
             return None
+        if self._uses_kde_colors(ctx):
+            return noctalia.does_itself(ctx, "kcolorscheme", "KDE apps")
         if os.environ.get("QT_QPA_PLATFORMTHEME", "").startswith("gtk"):
             return "Qt apps follow GTK here, so there is nothing else to do"
         return "neither qt6ct nor KDE's colour settings are in use"
@@ -485,7 +492,9 @@ class Qt(Target):
                 lines = ["[Appearance]", f"color_scheme_path={scheme}", "custom_palette=true"]
                 lines += [f"icon_theme={icons}"] if icons else []
                 stage.set_block(self._config(ctx, tool), "colours", "\n".join(lines), comment=";")
-        if b"[Colors:" in (stage.read_bytes(self._kde(ctx)) or b""):
+        if noctalia.does_itself(ctx, "kcolorscheme", "KDE apps"):
+            stage.remove_block(self._kde(ctx), "colours")
+        elif b"[Colors:" in (stage.read_bytes(self._kde(ctx)) or b""):
             stage.set_block(self._kde(ctx), "colours", kde_colors(theme), comment="#")
 
     def eject(self, stage: Stage) -> None:
@@ -506,39 +515,42 @@ class Qt(Target):
 
 def qt_palette(theme: Theme) -> str:
     """QPalette's roles in their order, 21 of them in Qt 5 and one more in Qt 6. qt5ct ignores the last."""
-    background, surface, overlay, border, text, muted, accent = (theme[f"colors.{n}"] for n in (
-        "background", "surface", "overlay", "border", "text", "muted", "accent"))
-    link, on_accent = c.ensure_contrast(theme["colors.secondary"], background, 4.5), theme["colors.accent_text"]
+    background, surface, overlay, border, accent, on_accent = (theme[f"colors.{n}"] for n in (
+        "background", "surface", "overlay", "border", "accent", "accent_text"))
+    text, link, quiet = (theme.readable(f"colors.{name}", surface, background) for name in ("text", "secondary", "muted"))
+    visited = c.fit(c.mix(link, quiet, 0.5), surface, background)
 
     def row(words: str, fill: str, on_fill: str) -> str:
+        on_button = c.ensure_contrast(words, overlay)
         roles = [words, overlay, c.mix(overlay, border, 0.7), overlay, background, surface,  # WindowText Button Light..Mid
-                 words, text, words, c.mix(background, surface, 0.5), background, "#000000",  # Text BrightText ButtonText Base..
-                 fill, on_fill, link, c.mix(link, muted, 0.5), surface, background,  # Highlight.. Link.. AlternateBase, unused
-                 overlay, text, muted, fill]  # ToolTipBase ToolTipText PlaceholderText Accent
+                 words, text, on_button, c.mix(background, surface, 0.5), background, "#000000",  # Text.. ButtonText Base..
+                 fill, on_fill, link, visited, surface, background,  # Highlight.. Link.. AlternateBase, unused
+                 overlay, c.ensure_contrast(text, overlay), quiet, fill]  # ToolTipBase ToolTipText PlaceholderText Accent
         return ", ".join("#ff" + c.bare(color) for color in roles)
 
-    return "\n".join([f"; {HEADER}", "[ColorScheme]", f"active_colors={row(text, accent, on_accent)}",
-                      f"disabled_colors={row(muted, border, text)}", f"inactive_colors={row(text, accent, on_accent)}"]) + "\n"
+    normal, disabled = row(text, accent, on_accent), row(quiet, border, theme.readable("colors.text", border))
+    return (f"; {HEADER}\n[ColorScheme]\nactive_colors={normal}\ndisabled_colors={disabled}\n"
+            f"inactive_colors={normal}\n")
 
 
 def kde_colors(theme: Theme) -> str:
     """The colour groups of a KDE colour scheme."""
-    background, surface, overlay, text, accent = (theme[f"colors.{n}"] for n in (
-        "background", "surface", "overlay", "text", "accent"))
+    background, surface, overlay, accent = (theme[f"colors.{n}"] for n in ("background", "surface", "overlay", "accent"))
 
-    def group(name: str, fill: str, other: str, words: str) -> list[str]:
-        on = {key: c.ensure_contrast(theme[f"colors.{role}"], fill, 4.5) for key, role in {
+    def group(name: str, fill: str, other: str) -> list[str]:
+        on = {key: theme.readable(f"colors.{role}", fill, other) for key, role in {
             "Active": "accent", "Inactive": "subtext", "Link": "secondary", "Visited": "secondary", "Negative": "error",
             "Neutral": "warning", "Positive": "success"}.items()}
-        values = {"BackgroundNormal": fill, "BackgroundAlternate": other, "ForegroundNormal": words,
+        values = {"BackgroundNormal": fill, "BackgroundAlternate": other,
+                  "ForegroundNormal": theme.ink(fill) if fill == accent else theme.readable("colors.text", fill, other),
                   **{f"Foreground{key}": color for key, color in on.items()},
                   "DecorationFocus": accent, "DecorationHover": accent}
         return [f"[Colors:{name}]", *("{}={},{},{}".format(key, *c.rgb(color)) for key, color in values.items()), ""]
 
     between = c.mix(background, surface, 0.5)
-    groups = [("Window", background, surface, text), ("View", between, surface, text), ("Button", overlay, surface, text),
-              ("Selection", accent, accent, theme["colors.accent_text"]), ("Tooltip", overlay, surface, text),
-              ("Complementary", surface, background, text), ("Header", background, surface, text)]
+    groups = [("Window", background, surface), ("View", between, surface), ("Button", overlay, surface),
+              ("Selection", accent, accent), ("Tooltip", overlay, surface), ("Complementary", surface, background),
+              ("Header", background, surface), ("Header][Inactive", background, surface)]  # windows without focus
     return "\n".join(line for args in groups for line in group(*args)).rstrip()
 
 

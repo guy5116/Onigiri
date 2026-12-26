@@ -13,8 +13,8 @@ from typing import Any
 
 from onigiri import fsio, schema
 from onigiri.ctx import Ctx
-from onigiri.errors import ConflictError
-from onigiri.theme import BUILTIN_DIR, Library, Theme
+from onigiri.errors import ConflictError, OnigiriError
+from onigiri.theme import BUILTIN_DIR, Library, Theme, given_up
 
 MAX_STEPS = 200
 MERGE_SECONDS = 0.8  # a slider that is being dragged makes one step, not two hundred
@@ -61,7 +61,10 @@ class Editor:
 
     @property
     def changed_elsewhere(self) -> bool:
-        return self._on_disk(self.theme.slug) != self._seen
+        try:
+            return self._on_disk(self.theme.slug) != self._seen
+        except OnigiriError:  # somebody took the right to read it away
+            return True
 
     @property
     def dirty(self) -> bool:
@@ -102,20 +105,29 @@ class Editor:
         self.set_many({key: None})
 
     def set_many(self, changes: Mapping[str, Any]) -> None:
-        """Several settings as one step. None takes a setting out of the theme."""
-        self._step(self.theme.with_values(dict(changes)), tuple(sorted(changes)))
+        """Several settings as one step. None takes a setting out of the theme.
+
+        A drag starts from the theme before it: a colour that only cannot be read on the way must not be given up.
+        """
+        what = tuple(sorted(changes))
+        last = self._going_on(what)
+        self._step((last.before if last else self.theme).with_values(dict(changes)), what)
 
     def set_skip(self, target: str, skip: bool) -> None:
         """Whether this theme leaves an app alone."""
         others = [t for t in self.theme.skip if t != target]
         self._step(replace(self.theme, skip=tuple(sorted([*others, target] if skip else others)), _cache={}), (f"skip {target}",))
 
+    def _going_on(self, what: tuple[str, ...]) -> Step | None:
+        """The last step, if the same settings are still being changed."""
+        last = self._past[-1] if self._past and not self._future else None
+        return last if last and last.what == what and self._clock() - last.at < MERGE_SECONDS else None
+
     def _step(self, after: Theme, what: tuple[str, ...]) -> None:
         if same(after, self.theme):
             return
-        now = self._clock()
-        last = self._past[-1] if self._past else None
-        if last and not self._future and last.what == what and now - last.at < MERGE_SECONDS:
+        now, last = self._clock(), self._going_on(what)
+        if last:
             last.after, last.at = after, now
             if same(last.before, after):
                 self._past.pop()
@@ -164,6 +176,12 @@ class Editor:
     @property
     def redo_label(self) -> str:
         return self._named(self._future[-1] if self._future else None)
+
+    @property
+    def gave_up(self) -> list[str]:
+        """Colours that the last edit made automatic, because they could not be read any more."""
+        last = self._past[-1] if self._past else None
+        return given_up(last.before, last.after, last.what) if last else []
 
     def difference(self) -> tuple[str, Any, Any] | None:
         """The setting changed last that still differs from the saved theme: (key, saved value, value now)."""

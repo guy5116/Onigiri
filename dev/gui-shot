@@ -55,13 +55,14 @@ def picture(path: Path) -> None:
 
 
 def environment(home: Path, display: int) -> dict[str, str]:
+    """GSK_RENDERER: with its own renderer, gtk4-broadwayd 4.24 loses count of what it has drawn now and then, and aborts."""
     mine = ("WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "NIRI_CONFIG", "NIRI_SOCKET", "CLAUDE_CONFIG_DIR")
     env = {k: v for k, v in os.environ.items() if k not in mine}
     return env | {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
                   "XDG_STATE_HOME": str(home / ".local/state"), "XDG_CACHE_HOME": str(home / ".cache"),
                   "XDG_RUNTIME_DIR": str(home / "run"), "ONIGIRI_SANDBOX": "1", "GSETTINGS_BACKEND": "memory", "GTK_A11Y": "none",
-                  "GDK_BACKEND": "broadway", "BROADWAY_DISPLAY": f":{display}", "PYTHONDONTWRITEBYTECODE": "1",
-                  "PYTHONPATH": str(ROOT), "G_ENABLE_DIAGNOSTIC": "0"}
+                  "GDK_BACKEND": "broadway", "GSK_RENDERER": "cairo", "BROADWAY_DISPLAY": f":{display}",
+                  "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(ROOT), "G_ENABLE_DIAGNOSTIC": "0"}
 
 
 def broadway(env: dict[str, str], home: Path) -> subprocess.Popen:
@@ -101,7 +102,13 @@ def scenes():
         unsaved(window)
         window.review()
 
-    return {"unsaved": ("windows", unsaved), "color": ("colors", popover), "review": ("colors", review),
+    def told(window):
+        window.tell_all("Good to know", ["kitty still has Onigiri's lines: the file belongs to somebody else",
+                                         "restart Alacritty to see its new font", "niri has reloaded its config"])
+
+    return {"unsaved": ("windows", unsaved), "told": ("backups", told),
+            "first-keys": ("keys", lambda window: window.apply_keys()),
+            "color": ("colors", popover), "review": ("colors", review),
             "picker-font": ("terminal", picker("terminal.font")), "picker-cursor": ("cursor", picker("cursor.theme")),
             "new-picture": ("themes", press("shoot_new")), "import": ("themes", press("shoot_import")),
             "key-edit": ("keys", press("shoot_edit")), "key-new": ("keys", press("shoot_new")),

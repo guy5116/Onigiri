@@ -7,7 +7,7 @@ from onigiri.gui.pages.base import SettingsPage
 
 class PAGE(SettingsPage):
     title = "Cursor, icons, fonts"
-    intro = "You can choose from what is installed on this computer."
+    intro = "You can choose from what is installed on this computer. The preview does not show icons."
     parts = (
         ("Mouse cursor", "", ("cursor",)),
         ("Icons", "", ("icons",)),

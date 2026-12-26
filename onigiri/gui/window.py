@@ -14,16 +14,16 @@ from gi.repository import Adw, Gio, GLib, Gtk
 from onigiri import __version__
 from onigiri.ctx import Ctx
 from onigiri.engine import Engine, Outcome
-from onigiri.errors import ConflictError, OnigiriError, ThemeError
+from onigiri.errors import BackupError, ConflictError, OnigiriError
 from onigiri.gui import desk, dialogs
 from onigiri.gui.pages import PAGES, Entry, find
 from onigiri.gui.preview import PictureLoader, Preview
 from onigiri.gui.state import Editor
-from onigiri.gui.work import Jobs
+from onigiri.gui.work import Done, Failed, Jobs
 from onigiri.theme import Library, Theme
 
 FIRST = "ume"
-MESSAGES = 12
+SHORTCUTS = hasattr(Adw, "ShortcutsDialog")  # since libadwaita 1.8
 WIDE, SIDE_BY_SIDE = 1000, 720  # from these widths on: with sidebar; with the preview next to the page instead of above it
 
 
@@ -35,7 +35,7 @@ def first_theme(ctx: Ctx, engine: Engine) -> str:
             if slug:
                 library.load(slug)
                 return slug
-        except ThemeError:
+        except OnigiriError:  # damaged, or not yours to read
             continue
     raise OnigiriError("not one theme can be loaded", "See what is wrong with: onigiri doctor")
 
@@ -50,14 +50,16 @@ class Window(Adw.ApplicationWindow):
         self.engine = Engine(ctx, lambda text: GLib.idle_add(self._progressed, text))
         self.jobs = Jobs(lambda task: GLib.idle_add(lambda: task() and False), self.show_error)
         self.editor = Editor(ctx, first_theme(ctx, self.engine))
-        self.desk: dict[str, Any] = dict(desk.USUAL)
+        self.yours: dict[str, Any] = {}  # settings as you have them without a theme, as far as that is known
+        self.desk: dict[str, Any] = dict(desk.USUAL)  # the same, with a guess for all others
         self.on_progress: Callable[[str], None] = lambda text: None
         self.current = ""  # slug of the theme in use
+        self._applied = ""  # its look when it was applied
         self._pages: dict[str, Any] = {}
         self._page: Any = None
         self._stale: set[str] = set()  # pages that have not seen the last edits
         self._unread: set[str] = set()  # pages that have not looked at the disk since something changed there
-        self._closing = False
+        self._closing = self._wants_to_close = False
         self.danger = ""  # set while the computer should not be restarted
         self._told_danger = False
         self._confessing = False  # an unexpected error is on the screen
@@ -152,11 +154,12 @@ class Window(Adw.ApplicationWindow):
         second.append("Show the preview", "win.preview")
         menu.append_section(None, second)
         third = Gio.Menu()
-        third.append("Keyboard shortcuts", "win.shortcuts")
+        if SHORTCUTS:
+            third.append("Keyboard shortcuts", "win.shortcuts")
         third.append("About Onigiri", "win.about")
         menu.append_section(None, third)
         more = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menu", primary=True)
-        more.update_property([Gtk.AccessibleProperty.LABEL], ["Menu"])
+        dialogs.spoken(more, "Menu")
         header.pack_end(more)
         self._apply = dialogs.button("Review and apply", "", "See what would change on your desktop (Ctrl+Enter)", self.review,
                                      "suggested-action")
@@ -215,7 +218,7 @@ class Window(Adw.ApplicationWindow):
                 ("redo", self.editor.redo, "<Control><Shift>z"), ("review", self.review, "<Control>Return|<Control>KP_Enter"),
                 ("search", self.search, "<Control>f"), ("save-as", self.save_as, "<Control><Shift>s"),
                 ("revert", self.revert, ""), ("undo-apply", self.undo_apply, ""),
-                ("shortcuts", self._shortcuts, "<Control>question"), ("about", self._about, ""),
+                *([("shortcuts", self._shortcuts, "<Control>question")] if SHORTCUTS else []), ("about", self._about, ""),
                 ("close", self.close, "<Control>w|<Control>q")):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", self._act, name, run)
@@ -246,7 +249,7 @@ class Window(Adw.ApplicationWindow):
         for title, items in (("Theme", (("Save", "<Control>s"), ("Save as new theme", "<Control><Shift>s"),
                                         ("Undo", "<Control>z"), ("Redo", "<Control><Shift>z"))),
                              ("Desktop", (("Review and apply", "<Control>Return"),)),
-                             ("Window", (("Search on this page", "<Control>f"), ("Show or hide the preview", "F9"),
+                             ("Window", (("Search the hotkeys", "<Control>f"), ("Show or hide the preview", "F9"),
                                          ("Keyboard shortcuts", "<Control>question"), ("Close", "<Control>w")))):
             section = Adw.ShortcutsSection(title=title)
             for words, keys_ in items:
@@ -298,10 +301,9 @@ class Window(Adw.ApplicationWindow):
         return self._page
 
     def search(self) -> None:
-        """Ctrl+F: the page's own search, or the hotkeys, the longest list there is."""
-        if not self._page.search():
-            self.go("keys")
-            self._page.search()
+        """Ctrl+F: the hotkeys, the longest list there is."""
+        self.go("keys")
+        self._page.search()
 
     # ---- keeping everything in step
     def _edited(self) -> None:
@@ -328,26 +330,26 @@ class Window(Adw.ApplicationWindow):
     @property
     def in_use(self) -> bool:
         """Is what the editor shows on the desktop? Edits that were saved but not applied do not count."""
-        if self.editor.theme.slug != self.current:
-            return False
-        file = self.ctx.user_themes / self.current / "theme.toml"
-        try:
-            return file.stat().st_mtime <= self._applied_at + 1
-        except OSError:
-            return True
+        return self.was_applied(self.editor.theme)
+
+    def was_applied(self, theme: Theme) -> bool:
+        """Not only a theme of this name. After a backup was restored, nobody knows more than that."""
+        return theme.slug == self.current and self._applied in ("", theme.look)
 
     def read_state(self) -> None:
         state = self.engine.state()
-        self.current = state["theme"]
         last = state["history"][-1] if state["history"] else {}
-        self._applied_at = last.get("time", float("inf")) if isinstance(last, dict) else float("inf")
-        self.last_change = last.get("backup", "") if isinstance(last, dict) else ""
+        self.current, self._applied = state["theme"], "undone in part" if last.get("waiting") else state["look"]
+        self.last_change = last.get("backup", "")
         self.lookup_action("undo-apply").set_enabled(bool(last))
         self._show_title()
         if self.danger:
             self._warn(self.danger, "Show", lambda: self.go("boot"))
         elif self.engine.interrupted() and not self.jobs.changing:
             self._warn("The last change was cut off half way.", "Put things back", self.recover)
+        elif self.engine.damaged():
+            self._warn("Onigiri's own notes are damaged, so undo is not possible. Your backups are fine.", "Backups",
+                       lambda: self.go("backups"))
         elif self.editor.changed_elsewhere:
             self._warn("This theme was changed by another program.", "Load it again", self.reload)
         else:
@@ -365,7 +367,7 @@ class Window(Adw.ApplicationWindow):
         self._banner.set_revealed(True)
 
     def _looked_around(self, found: dict[str, Any]) -> None:
-        self.desk = found
+        self.yours, self.desk = found, desk.USUAL | found
         self._edited()
 
     def _busy_changed(self) -> None:
@@ -375,6 +377,8 @@ class Window(Adw.ApplicationWindow):
         self.lookup_action("undo-apply").set_enabled(not busy and bool(self.last_change))
         if self._page:
             self._page.busy(busy)
+        if not busy:
+            self._touched()  # nobody looked at the disk meanwhile
 
     def _progressed(self, text: str) -> bool:
         self.on_progress(text)
@@ -433,32 +437,42 @@ class Window(Adw.ApplicationWindow):
         if words and action:
             made.set_button_label(words)
             made.connect("button-clicked", lambda _: action())
-            made.set_priority(Adw.ToastPriority.HIGH)
+        self.toasts.dismiss_all()  # "Undone" must not wait until "Applied" has had its time
         self.toasts.add_toast(made)
         return made
 
     def tell_all(self, heading: str, messages: Sequence[str]) -> None:
-        """Things worth knowing after a change. They stay until they are closed, but do not get in the way."""
+        """Things worth knowing after a change. Several wait folded up, so that the result stays in sight."""
         if not messages:
             self._told.set_reveal_child(False)
             return
-        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
-        words.append(dialogs.label(heading, "heading"))
-        shown = [*messages[:MESSAGES], *([f"and {len(messages) - MESSAGES} more like these"] if len(messages) > MESSAGES else [])]
-        for message in shown:
-            words.append(dialogs.label(dialogs.sentence(message), select=True))
-        card = Gtk.Box(spacing=8, margin_start=14, margin_end=14, margin_top=4, margin_bottom=10)
-        card.add_css_class("card")
-        card.add_css_class("told")
-        card.append(words)
-        close = dialogs.button("", "window-close-symbolic", "Close", lambda: self._told.set_reveal_child(False), "flat",
-                               "circular")
-        close.set_valign(Gtk.Align.START)
-        card.append(close)
-        scroller = Gtk.ScrolledWindow(child=card, propagate_natural_height=True, max_content_height=200,
-                                      hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self._told.set_child(scroller)
+        self._wants_to_close = False  # they have to be read first
+        first, *more = map(dialogs.sentence, messages)
+        if more:
+            made = dialogs.fold(heading, first, subtitle_lines=1)
+            for text in (first, *more):
+                line = dialogs.row(text)
+                line.set_title_lines(0)
+                line.set_title_selectable(True)
+                made.add_row(line)
+        else:
+            made = dialogs.row(heading, first)
+            made.set_subtitle_selectable(True)
+        made.add_suffix(dialogs.button("", "window-close-symbolic", "Close", lambda: self._told.set_reveal_child(False), "flat",
+                                       "circular"))
+        group = dialogs.group("", "", made)
+        for side in ("start", "end", "top", "bottom"):
+            group.set_property(f"margin-{side}", 10)
+        self._told.set_child(Gtk.ScrolledWindow(child=group, propagate_natural_height=True, max_content_height=260,
+                                                hscrollbar_policy=Gtk.PolicyType.NEVER))
         self._told.set_reveal_child(True)
+
+    def tell_outcome(self, outcome: Outcome, again: str = "", heading: str = "Not finished") -> None:
+        """What is worth knowing after a change. First what could not be put back yet. again: how to go on with that here."""
+        if outcome.left:
+            self.tell_all(heading, [*outcome.left, *filter(None, [again]), *outcome.messages])
+        else:
+            self.tell_all("Good to know", outcome.messages)
 
     def show_error(self, error: BaseException, heading: str = "That did not work") -> None:
         """One dialog at a time for mistakes of ours: one while drawing would otherwise open sixty a second."""
@@ -589,7 +603,14 @@ class Window(Adw.ApplicationWindow):
         self.attempt(lambda: self.editor.open(self.editor.theme.slug), "This theme cannot be opened")
         self.read_state()
 
-    # ---- changing the desktop
+    # ---- changing something
+    def change(self, what: str, work: Callable[[], Any], done: Done, failed: Failed | None = None) -> bool:
+        """In the background, one at a time. Somebody who asks for a second one meanwhile is told that nothing happened."""
+        if self.jobs.change(what, work, done, failed):
+            return True
+        dialogs.tell(self, "One thing at a time", f"{self.jobs.changing} is not done yet. Try again in a moment.")
+        return False
+
     def review(self, theme: Theme | None = None, only: Sequence[str] | None = None) -> None:
         """Look at what would change. With a theme, that one is reviewed instead of what is in the editor."""
         if self.jobs.changing or self.get_visible_dialog():
@@ -598,14 +619,15 @@ class Window(Adw.ApplicationWindow):
 
         Review(self, theme, only).present(self)
 
-    def changed_desktop(self, words: str, outcome: Outcome) -> None:
-        """After apply or restore: say so, and offer the way back."""
+    def changed_desktop(self, words: str, outcome: Outcome, again: str = "") -> None:
+        """After apply, restore or eject: say so, and offer the way back."""
         self.read_state()
+        words = "Not everything could be put back yet." if outcome.left else words
         if outcome.backup:
             self.toast(words, "Undo", lambda: self.undo_apply(outcome.backup), 12)
         else:
             self.toast(words)
-        self.tell_all("Good to know", outcome.messages)
+        self.tell_outcome(outcome, again)
         self.after_change()
 
     def after_change(self) -> None:
@@ -614,32 +636,50 @@ class Window(Adw.ApplicationWindow):
         self._stale |= set(self._pages)
         self._disk_changed()
 
-    def undo_apply(self, expected: str = "", force: bool = False) -> None:
-        """Take back the last change of the desktop. expected: the backup of the change the button was offered for."""
+    def undo_apply(self, expected: str = "", force: bool | None = None) -> None:
+        """Take back the last change of the desktop. expected: the backup of the change the button was offered for.
+
+        force: also what was edited since, and without what cannot be put back. None: not decided yet, so ask if it matters.
+        """
         history = self.engine.state()["history"]
-        if expected and (not history or history[-1].get("backup") != expected):
+        last = history[-1] if history else {}
+        if expected and last.get("backup") != expected:
             self.toast("Something else was changed since then. See Backups for the way back.", "Backups",
                        lambda: self.go("backups"))
+            return
+        if force is None and last.get("waiting"):
+            dialogs.ask(self, "Go on undoing?", "Not everything could be put back the last time. If that is solved now, try "
+                        "again. Or leave the rest as it is.",
+                        [("leave", "Leave the rest", "destructive"), ("again", "Try again", "suggested")],
+                        lambda answer: self.undo_apply(expected, answer == "leave"))
             return
 
         def failed(error: BaseException) -> None:
             self.read_state()
-            if isinstance(error, ConflictError) and not force and error.hint.startswith("Undo anyway"):
-                dialogs.ask(self, "Undo anyway?",
-                            f"{dialogs.sentence(error.message)} Undoing puts these files back to how they were "
-                            "before the change. Your later edits to them are kept in an automatic backup.",
+            if isinstance(error, (BackupError, ConflictError)) and not force and "--force" in error.hint:
+                more = ("Undoing puts them back to how they were before the change. What they are now is kept in an automatic "
+                        "backup." if isinstance(error, ConflictError) else "What is damaged stays as it is now.")
+                dialogs.ask(self, "Undo anyway?", f"{dialogs.sentence(error.message)} {more}",
                             [("force", "Undo anyway", "destructive")], lambda _: self.undo_apply(expected, True))
             else:
                 self.show_error(error, "Nothing was undone")
 
         def done(outcome: Outcome) -> None:
             self.read_state()
-            self.toast("Undone. Your desktop is as it was before." if outcome.files or outcome.settings
-                       else "An earlier change was cut off. It was put back.")
-            self.tell_all("Good to know", outcome.messages)
+            kept = self.last_change == last.get("backup")  # still on the list of what can be undone
+            if outcome.left and not kept:
+                self.toast("The rest stays as it is now.")
+                self.tell_outcome(outcome, "“Remove…” on the page Backups takes out what is left of Onigiri", "Left as it is")
+            elif outcome.left:
+                self.toast("Not everything could be undone yet.")
+                self.tell_outcome(outcome, "When that is solved, press “Take it back” on the page Backups")
+            else:
+                self.toast("An earlier change was cut off. It was put back." if kept else
+                           "Undone." if outcome.files or outcome.settings else "There was nothing to put back.")
+                self.tell_outcome(outcome)
             self.after_change()
 
-        self.jobs.change("Undoing the last change", lambda: self.engine.undo(force=force), done, failed)
+        self.change("Undoing the last change", lambda: self.engine.undo(force=bool(force)), done, failed)
 
     def recover(self) -> None:
         def work() -> str:
@@ -651,7 +691,7 @@ class Window(Adw.ApplicationWindow):
             self.tell_all("Everything is put back", [text or "Nothing was cut off. All is well."])
             self.after_change()
 
-        self.jobs.change("Putting things back", work, done)
+        self.change("Putting things back", work, done)
 
     # ---- hotkeys belong to you, not to a theme, so several pages may ask to apply them
     def apply_keys(self) -> None:
@@ -659,8 +699,9 @@ class Window(Adw.ApplicationWindow):
         if not self.current:
             name = dialogs.clean(self.editor.theme.name, 40)
             dialogs.ask(self, "Hotkeys come with a theme",
-                        "No theme is in use yet. As soon as you apply one, your hotkeys work too.",
-                        [("review", f"Review {name}", "suggested")], lambda _: self.review())
+                        f"No theme is in use yet. You can apply {name} everywhere, or only in niri: that is your hotkeys, and "
+                        "how windows look.", [("niri", "Only niri", ""), ("review", f"Review {name}", "suggested")],
+                        lambda answer: self.review(only=["niri"] if answer == "niri" else None))
             return
         self.attempt(lambda: self.review(self.editor.library.load(self.current), ["niri"]))
 
@@ -690,10 +731,13 @@ class Window(Adw.ApplicationWindow):
             self.settle(self.close)
             return True
         if self.danger and not self._told_danger:
-            self._told_danger = True
+            def answered(_: str) -> None:
+                self._told_danger = True
+                self.close()
+
             dialogs.ask(self, self.danger,
                         "The page Boot says what is wrong and how to solve it. That page is gone when you close.",
-                        [("close", "Close anyway", "destructive")], lambda _: self.close())
+                        [("close", "Close anyway", "destructive")], answered)
             return True
         self._closing = True
         if self._look_later:
@@ -704,15 +748,16 @@ class Window(Adw.ApplicationWindow):
         return False
 
     def _close_when_done(self) -> None:
-        if getattr(self, "_wants_to_close", False):
+        if self._wants_to_close:
             return
         self._wants_to_close = True
 
         def look() -> bool:
             if self.jobs.changing:
                 return True
-            self._wants_to_close = False
-            self.close()
+            wanted, self._wants_to_close = self._wants_to_close, False
+            if wanted and not self.get_visible_dialog():  # it says how this ended, and has to be read first
+                self.close()
             return False
 
         GLib.timeout_add(200, look)

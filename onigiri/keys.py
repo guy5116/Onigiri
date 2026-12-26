@@ -16,7 +16,6 @@ from __future__ import annotations
 import ctypes
 import difflib
 import html
-import json
 import os
 import re
 import tomllib
@@ -26,7 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from onigiri import fsio, kdl
+from onigiri import fsio, kdl, tomltext
 from onigiri.errors import OnigiriError, ThemeError
 
 if TYPE_CHECKING:
@@ -625,10 +624,20 @@ class KeyStore:
         return found
 
     def _save(self, entries: dict[str, str]) -> None:
+        """Only the lines that changed are written, because people edit this file too."""
         if len(entries) > MAX_BINDS:
             raise OnigiriError(f"more than {MAX_BINDS} hotkeys")
-        lines = [f"{_toml(combo)} = {_toml(action)}\n" for combo, action in sorted(entries.items())]
-        fsio.atomic_write(self.path, (self.HEADER + "\n[keys]\n" + "".join(lines)).encode())
+        before = self._entries()
+        text = (fsio.read_bytes(self.path) or f"{self.HEADER}\n[keys]\n".encode()).decode("utf-8-sig")
+        table = () if before and "keys" not in tomllib.loads(text) else ("keys",)
+        changes = {(*table, combo): entries.get(combo) for combo in sorted(before.keys() | entries.keys())
+                   if before.get(combo) != entries.get(combo)}
+        try:
+            text = tomltext.edit(text, changes)
+        except ValueError:
+            raise self._problem("the hotkeys are written in a way that Onigiri cannot change",
+                                'Write one hotkey per line there: "Mod+T" = \'spawn "kitty"\'') from None
+        fsio.atomic_write(self.path, text.encode())
 
     def _without(self, combo: str) -> dict[str, str]:
         mod = _mod(self.ctx)
@@ -649,13 +658,6 @@ class KeyStore:
             return False
         self._save(left)
         return True
-
-
-def _toml(text: str) -> str:
-    """A TOML string, in single quotes if that avoids backslashes: 'spawn "kitty"'."""
-    if re.search(r'["\\]', text) and "'" not in text and text.isprintable():
-        return f"'{text}'"
-    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")  # JSON's escapes are valid TOML
 
 
 def _mod(ctx: Ctx) -> str:

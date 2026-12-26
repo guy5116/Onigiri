@@ -56,6 +56,10 @@ The boot menu and the splash are not in this list on purpose. `onigiri apply` ne
 - Where it cannot (fastfetch, btop, micro, Zellij, Claude Code), single values are replaced in place and the old ones remembered.
 - The app's own checker looks at the result before anything is written, if it has one (`niri validate`, `fish --no-execute`,
   `foot --check-config`, kitty's and GTK's own parsers and others).
+- Noctalia can colour other apps with templates of its own. For kitty, Alacritty, fuzzel, tmux, GTK and niri, Onigiri's include
+  stays below that of Noctalia, so that the theme wins. btop, Cava, Yazi, micro, bat, Starship and KDE apps can have only one
+  theme, and Noctalia picks its own again after every change. If its template for one of these is on, Onigiri leaves the app
+  alone; Noctalia uses the same colours.
 - `onigiri eject` takes all of it out again and puts back what was there.
 
 ## Adding an app

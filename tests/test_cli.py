@@ -1,9 +1,14 @@
 import json
+import os
 import subprocess
+import sys
 
 import pytest
 
 from onigiri import cli
+from onigiri import engine as e
+from onigiri.backup import Backups
+from onigiri.theme import Library
 
 
 def run(capsys, *argv):
@@ -21,9 +26,17 @@ def test_help_without_a_display(home, capsys, monkeypatch):
 
 @pytest.fixture
 def mine(ctx, theme):
-    from onigiri.theme import Library
-
     return Library(ctx).create("mine", theme)
+
+
+@pytest.fixture
+def app(home, tmp_path, monkeypatch):
+    """At least one app that can be themed, also on a computer that has none."""
+    program = tmp_path / "programs/btop"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{os.environ['PATH']}:{program.parent}")
 
 
 def test_set_get_and_unset(home, capsys, mine):
@@ -46,6 +59,14 @@ def test_set_get_and_unset(home, capsys, mine):
 def test_mistakes_get_a_useful_answer(home, capsys, mine, argv, words):
     code, _, err = run(capsys, *argv)
     assert code == 1 and words in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("group, same", [("keys", "list"), ("backup", "list"), ("boot", "status")])
+def test_a_group_alone_shows_what_there_is(home, capsys, ctx, group, same):
+    (ctx.config / "niri").mkdir()
+    (ctx.config / "niri/config.kdl").write_text('binds {\n    Mod+T { spawn "kitty"; }\n}\n')
+    alone = run(capsys, group)
+    assert alone == run(capsys, group, same) and alone[0] == 0 and (group != "keys" or "Mod+T" in alone[1])
 
 
 def test_list_is_json_for_scripts(home, capsys, mine):
@@ -77,8 +98,173 @@ def test_restore_needs_a_yes(home, capsys, mine):
     assert code == 1 and "--yes" in err
 
 
-def test_control_characters_do_not_reach_the_terminal():
+def test_control_characters_do_not_reach_the_terminal(home, capsys, ctx, mine):
     assert cli.clean("a\x1b]0;evil\x07b\u202e") == "a]0;evilb"
+    path = ctx.user_themes / "mine/theme.toml"
+    path.write_text(path.read_text() + '\nodd = "\\u001b[2J"\n[keys]\n"Mod+T" = "spawn \\"x\\u001b[2J\\""\n')
+    (path.parent / "x\x1b[2J.txt").write_text("\x1b[2J")
+    run(capsys, "backup", "create")
+    (path.parent / "x\x1b[2J.txt").unlink()
+    for argv in ("show mine", "backup show latest", "backup diff latest", "backup restore latest -y"):
+        code, out, err = run(capsys, *argv.split())
+        assert code == 0 and "\x1b" not in out + err and "\\x1b[2J" in out, argv
+
+
+# ---- backups
+@pytest.fixture
+def imported(home, capsys, ctx, mine, tmp_path):
+    """The backup of somebody else, with a program in it."""
+    script = ctx.user_themes / "mine/run.sh"
+    script.write_text("echo hello\n")
+    run(capsys, "backup", "create")
+    path = run(capsys, "backup", "export", "latest", "--to", str(tmp_path))[1].strip()
+    script.unlink()
+    code, _, err = run(capsys, "backup", "import", path)
+    assert code == 0 and "can start programs" in err and "run.sh" in err
+    return next(b.id for b in Backups(ctx).list() if b.kind == "imported")
+
+
+@pytest.mark.parametrize("argv", [["show"], ["diff"], ["restore"], ["restore", "-y"]])
+def test_an_imported_backup_says_what_can_start_programs(capsys, imported, argv):
+    code, _, err = run(capsys, "backup", argv[0], imported, *argv[1:])
+    assert "of these files can start programs" in err and "themes/mine: run.sh" in err
+    assert code == (1 if argv == ["restore"] else 0)
+
+
+def test_files_that_did_not_exist_are_not_counted(app, capsys, ctx, mine):
+    run(capsys, "apply", "mine")
+    made = next(b for b in Backups(ctx).list() if b.kind == "auto")
+    assert any(entry.sha256 is None for entry in made.entries)
+    listed = next(b for b in json.loads(run(capsys, "backup", "list", "--json")[1]) if b["id"] == made.id)
+    assert listed["files"] == len([entry for entry in made.entries if entry.sha256])
+
+
+def test_show_says_what_is_missing(home, capsys, ctx, mine):
+    (ctx.user_themes / "mine/.env").write_text("x")
+    assert "left out" in run(capsys, "backup", "create")[2]
+    assert ".env: its name looks like a secret" in run(capsys, "backup", "show", "latest")[1]
+
+
+def test_a_damaged_backup_can_be_deleted(home, capsys, ctx, mine):
+    run(capsys, "backup", "create")
+    store = Backups(ctx)
+    name = store.list()[0].id
+    (store.dir / name / "manifest.json").write_text("{")
+    assert run(capsys, "backup", "delete", name)[0] == 1
+    assert run(capsys, "backup", "delete", name, "-y")[0] == 0
+    assert not (store.dir / name).exists()
+    assert run(capsys, "backup", "delete", name, "-y")[0] == 1
+
+
+def test_only_a_whole_restore_brings_the_theme_back(home, capsys, ctx, mine):
+    run(capsys, "apply", "mine")
+    run(capsys, "backup", "create")
+    run(capsys, "eject", "-y")
+    assert "none yet" in run(capsys, "status")[1]
+    assert run(capsys, "backup", "restore", "latest", "--only", "claude", "-y")[0] == 0
+    assert "none yet" in run(capsys, "status")[1]
+    assert run(capsys, "backup", "restore", "latest", "-y")[0] == 0
+    assert "Theme     mine" in run(capsys, "status")[1]
+
+
+def test_an_empty_choice_is_not_everything(home, capsys, ctx, mine):
+    """--only "$APPS" in a script, and nothing in it."""
+    run(capsys, "backup", "create", "--only", "claude")
+    for argv in ("backup restore latest -y --only", "backup create --only", "apply mine --only", "apply mine --skip"):
+        code, _, err = run(capsys, *argv.split(), "")
+        assert code == 1 and "name of a target" in err, argv
+    code, _, err = run(capsys, "backup", "restore", "latest", "-y", "--only", "kitty")
+    assert code == 1 and "holds only claude" in err
+
+
+def test_status_and_doctor_see_what_an_earlier_theme_left(app, capsys, ctx, mine):
+    run(capsys, "apply", "mine")
+    assert "earlier theme" not in run(capsys, "status")[1]
+    (ctx.own_state / "state.json").unlink()
+    assert "earlier theme" in run(capsys, "status")[1] and "earlier theme" in run(capsys, "doctor")[1]
+    run(capsys, "eject", "-y")
+    assert "earlier theme" not in run(capsys, "status")[1]
+
+
+# ---- what went wrong is said
+@pytest.mark.parametrize("command", ["undo", "eject", "restore"])
+def test_something_left_is_no_success(home, capsys, ctx, mine, monkeypatch, command):
+    run(capsys, "backup", "create")
+    left = e.Outcome(3, 1, "x", ["Noctalia: no answer"], ["Noctalia: no answer"])
+    for name in ("undo", "eject", "commit_restore"):
+        monkeypatch.setattr(e.Engine, name, lambda *_, **__: left)
+    code, out, _ = run(capsys, *{"undo": "undo", "eject": "eject -y", "restore": "backup restore latest -y"}[command].split())
+    assert code == 1 and "Not finished" in out and "Noctalia: no answer" in out and "✓" not in out
+
+
+def test_status_names_what_waits_and_survives_a_missing_theme(home, capsys, ctx, mine):
+    engine = e.Engine(ctx)
+    step = {"backup": "x", "after": {}, "note": "apply gone", "waiting": ["noctalia wallpaper"]}
+    engine._save_state({"theme": "gone", "history": [step]})
+    code, out, _ = run(capsys, "status")
+    assert code == 0 and "Theme     gone" in out and "nobody knows" in out and "undo of “apply gone”, Noctalia wallpaper" in out
+    (ctx.own_state / "state.json").write_text("{")
+    assert "notes are damaged" in run(capsys, "status")[1] and "notes" in run(capsys, "doctor")[1]
+
+
+def test_a_full_disk_is_no_traceback(home, capsys, ctx, mine, monkeypatch):
+    def full(*_, **__):
+        raise OSError(28, "No space left on device", "/x")
+    for place, name in ((e.Engine, "state"), (Backups, "_create")):
+        with monkeypatch.context() as patch:  # undo() would also take away the private home
+            patch.setattr(place, name, full)
+            code, _, err = run(capsys, "backup", "create")
+        assert code == 1 and "No space left on device" in err
+
+
+def test_a_terminal_without_unicode(home, mine):
+    """A check mark that cannot be printed must not look like a failure."""
+    done = subprocess.run([sys.executable, "-P", "-m", "onigiri", "backup", "create"], capture_output=True, text=True,
+                          env={**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONPATH": os.getcwd()})
+    assert done.returncode == 0 and "\\u2713 Backup" in done.stdout
+
+
+# ---- themes edited by hand
+def test_edit_keeps_what_would_not_load(home, capsys, ctx, mine, monkeypatch, tmp_path):
+    path, editor = ctx.user_themes / "mine/theme.toml", tmp_path / "editor"
+    before = path.read_text()
+    editor.write_text('#!/bin/sh\nprintf "hours of work\\n" >> "$1"\n')
+    editor.chmod(0o755)
+    monkeypatch.setenv("VISUAL", str(editor))
+    code, _, err = run(capsys, "edit", "mine")
+    assert code == 1 and "theme.toml.rejected" in err
+    assert path.read_text() == before and "hours of work" in path.with_name("theme.toml.rejected").read_text()
+
+
+def test_set_names_what_it_does_not_know(home, capsys, ctx, mine):
+    path = ctx.user_themes / "mine/theme.toml"
+    path.write_text(path.read_text().replace("accent", 'acent = "#123456"\naccent'))
+    assert "acent" in run(capsys, "set", "--theme", "mine", "accent=#abcdef")[2]
+
+
+def test_set_says_which_colours_gave_way(home, capsys, mine):
+    assert run(capsys, "set", "--theme", "mine", "accent=#401020", "colors.accent_text=#ffffff")[0] == 0
+    code, out, err = run(capsys, "set", "--theme", "mine", "accent=#ffd9e0")
+    assert code == 0 and "Automatic again" in out and "Text on accent" in out and not err
+    assert "colors.text is hard to read on colors.background" in run(capsys, "set", "--theme", "mine", "text=#202024")[2]
+
+
+def test_a_picture_repaints_a_theme(home, capsys, ctx, mine, tmp_path):
+    images = pytest.importorskip("PIL.Image")
+    images.new("RGB", (64, 64), "#203040").save(tmp_path / "sea.png")
+    run(capsys, "set", "--theme", "mine", "niri.gaps=7", "niri.border_active=#ff0000", "terminal.cursor=#00ff00",
+        "colors.info=#0000ff")
+    assert run(capsys, "new", "sea", "--from", "mine", "--image", str(tmp_path / "sea.png"))[0] == 0
+    made = Library(ctx).load("sea")
+    assert made["niri.gaps"] == 7 and not {"niri.border_active", "terminal.cursor"} & set(made.values)
+    assert made["colors.info"] != "#0000ff" and made.wallpaper().is_file()
+
+
+def test_export_shows_the_programs_that_go_along(home, capsys, ctx, mine, tmp_path):
+    path = ctx.user_themes / "mine/theme.toml"
+    path.write_text(path.read_text() + '\n[keys]\n"Mod+T" = "spawn \\"curl\\" \\"token=abc\\""\n')
+    code, _, err = run(capsys, "export", "mine", "--to", str(tmp_path))
+    assert code == 0 and "token=abc" in err
 
 
 @pytest.mark.parametrize("shell", ["fish", "bash", "zsh"])

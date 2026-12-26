@@ -357,6 +357,78 @@ def test_alacritty_stays_last_among_imports_added_later(run, put, home, theme):
     assert path.read_text().count("onigiri.toml") == 1
 
 
+NOCTALIA = Path("/usr/share/noctalia/assets/templates")
+beside_noctalia = pytest.mark.skipif(not NOCTALIA.is_dir(), reason="needs Noctalia's templates")
+
+
+def let_noctalia(home, app, script="apply.sh"):
+    """Run what Noctalia runs when its own template for an app is on. Its signals to running programs go nowhere."""
+    folder = home / "no-signals"
+    folder.mkdir(exist_ok=True)
+    for name in ("pkill", "pgrep", "gsettings", "dconf"):
+        (folder / name).write_text("#!/bin/sh\nexit 1\n")
+        (folder / name).chmod(0o755)
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": f"{folder}:/usr/bin"}
+    subprocess.run(["bash", NOCTALIA / app / script, *(["dark"] if app == "gtk" else [])], env=env, check=False, timeout=20,
+                   capture_output=True)
+
+
+@beside_noctalia
+@pytest.mark.parametrize("text", [None, "[font]\nsize = 9\n", "[general]\nlive_config_reload = true\n"])
+def test_alacritty_and_noctalia_share_one_list(run, put, home, theme, text):
+    path = home / ".config/alacritty/alacritty.toml"
+    if text is not None:
+        put(".config/alacritty/alacritty.toml", text)
+    run("alacritty", theme)
+    for _ in range(2):
+        let_noctalia(home, "alacritty")
+        run("alacritty", theme)
+        imports = tomllib.loads(path.read_text())["general"]["import"]
+        assert imports == ["~/.config/alacritty/themes/noctalia.toml", "~/.config/alacritty/onigiri.toml"]
+    run("alacritty", None)
+    assert tomllib.loads(path.read_text())["general"]["import"] == ["~/.config/alacritty/themes/noctalia.toml"]
+    let_noctalia(home, "alacritty", "undo.sh")
+    assert "import" not in path.read_text() or tomllib.loads(path.read_text())["general"]["import"] == []
+
+
+@pytest.mark.parametrize("entries", ['["a.toml"]', '["a.toml",]', "[]", '[\n  "a.toml", # mine\n]', '[\n  "a.toml"\n]', "[\n]",
+                                  "[\n  # nothing yet\n]"])
+def test_alacritty_list_can_grow(run, put, theme, entries):
+    """Noctalia writes no comma in front of what it adds, so ours needs one after it. Eject leaves your list as it was."""
+    text = f"[general]\nimport = {entries}\n"
+    path = put(".config/alacritty/alacritty.toml", text)
+    run("alacritty", theme)
+    head, end, _ = path.read_text().rpartition("]")
+    grown = f'{head}    "noctalia.toml",\n{end}'
+    assert tomllib.loads(grown)["general"]["import"][-2:] == ["~/.config/alacritty/onigiri.toml", "noctalia.toml"]
+    run("alacritty", None)
+    assert path.read_text() == text
+
+
+@beside_noctalia
+def test_kitty_theme_wins_over_a_template_of_noctalia(run, put, home, theme):
+    put(".config/kitty/kitty.conf", "font_size 11\n")
+    run("kitty", theme)
+    let_noctalia(home, "kitty")
+    put(".config/kitty/themes/noctalia.conf", "background #ff00ff\n")
+    stage = run("kitty", theme)
+    assert kitty_sees(home / ".config/kitty")["background"] == "#101014" and not stage.notes
+    before = (home / ".config/kitty/kitty.conf").read_text()
+    let_noctalia(home, "kitty")
+    assert (home / ".config/kitty/kitty.conf").read_text() == before
+
+
+@pytest.mark.parametrize("line", ["include wal.conf", "background #ff00ff", "color4 #0000ff"])
+def test_kitty_says_what_comes_after_the_theme(run, put, home, theme, line):
+    run("kitty", theme)
+    path = home / ".config/kitty/kitty.conf"
+    path.write_text(path.read_text() + f"font_size 12\n{line}\n")
+    [note] = run("kitty", theme).notes
+    assert line in note and "~/.config/kitty/kitty.conf" in note
+    path.write_text(path.read_text().replace(line, "# nothing"))
+    assert run("kitty", theme).notes == []
+
+
 @pytest.mark.parametrize("text", [
     "[font\nsize = 9\n", "[font]\nsize = 9\nsize = 10\n", "general = { live_config_reload = true }\n"])
 def test_alacritty_config_that_cannot_be_handled_is_left_alone(ctx, put, theme, text):

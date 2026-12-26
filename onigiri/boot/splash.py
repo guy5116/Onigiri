@@ -15,7 +15,7 @@ import random
 import re
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from onigiri import color as c
 from onigiri.boot.menu import GRAINS, POINT, RICE, both, disc, gradient, mask, pillow, seaweed, turned

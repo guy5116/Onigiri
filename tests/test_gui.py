@@ -3,7 +3,9 @@ process and a throwaway home of its own: buttons are pressed, and then the files
 
 from __future__ import annotations
 
+import gc
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -31,6 +33,7 @@ from onigiri.gui import desk, hotkeys, xcursor
 from onigiri.gui.pages import PAGES, find
 from onigiri.gui.state import Editor
 from onigiri.gui.work import Jobs
+from onigiri.targets.gtk import INTERFACE
 from onigiri.theme import REQUIRED
 
 
@@ -66,6 +69,32 @@ def test_a_dragged_slider_is_one_step_back(editor, clock):
     editor.redo()
     editor.redo()
     assert editor.get("niri.gaps") == 3 and editor.dirty and not editor.can_redo
+
+
+def test_a_drag_gives_up_no_other_colour_on_the_way(editor, clock):
+    """Dragging the accent past a colour on which its text cannot be read must not lose the text colour you chose."""
+    editor.set("colors.accent", "#8a1c33")
+    clock.now += 5
+    editor.set("colors.accent_text", "#fff4f0")
+    clock.now += 5
+    for accent in ("#a03048", "#ffd9e0", "#901c33"):
+        editor.set("colors.accent", accent)
+        clock.now += 0.1
+    assert editor.get("colors.accent") == "#901c33" and editor.is_set("colors.accent_text")
+    editor.undo()
+    assert editor.get("colors.accent") == "#8a1c33" and editor.is_set("colors.accent_text")
+
+
+def test_the_window_can_say_which_colour_gave_way(editor, clock):
+    editor.set("colors.accent", "#401020")
+    clock.now += 5
+    editor.set("colors.accent_text", "#ffffff")
+    clock.now += 5
+    assert not editor.gave_up
+    editor.set("colors.accent", "#ffd9e0")
+    assert editor.gave_up == [schema.field("colors.accent_text").label] and not editor.is_set("colors.accent_text")
+    editor.undo()
+    assert not editor.gave_up
 
 
 def test_wrong_values_change_nothing(editor):
@@ -111,6 +140,19 @@ def test_somebody_elses_edit_is_never_overwritten_in_silence(editor, ctx):
     assert Editor(ctx, "ume").get("niri.gaps") == 30
     editor.save(overwrite=True)
     assert Editor(ctx, "ume").get("niri.gaps") == 8
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may read everything")
+def test_a_theme_that_cannot_be_read_any_more(editor, ctx):
+    editor.set("niri.gaps", 7)
+    editor.save()
+    file = ctx.user_themes / "ume/theme.toml"
+    file.chmod(0)
+    try:
+        assert editor.changed_elsewhere
+    finally:
+        file.chmod(0o600)
+    assert not editor.changed_elsewhere
 
 
 def test_what_differs_from_the_saved_theme(editor):
@@ -195,8 +237,32 @@ def test_the_desk_is_read_from_the_niri_config(ctx, home):
     (home / ".config/niri").mkdir()
     (home / ".config/niri/config.kdl").write_text("layout { gaps 23; border { width 5; }; }\n")
     found = desk.look_around(ctx)
-    assert found["niri.gaps"] == 23
-    assert set(desk.USUAL) <= set(found)
+    assert found["niri.gaps"] == 23 and found["niri.border_width"] == 5
+    assert "bar.thickness" not in found, "what nobody knows is not called yours"
+
+
+def test_the_desk_is_read_from_kitty(ctx, home):
+    folder = home / ".config/kitty"
+    folder.mkdir()
+    (folder / "kitty.conf").write_text("font_family Iosevka\nfont_size 10\nfont_size 13.5\nwindow_padding_width 6 12\n"
+                                       "# background_opacity 0.5\ncursor_shape BEAM\ncursor_blink_interval 0\n"
+                                       "tab_bar_style nonsense\ncursor_trail wrong\n")
+    found = {key: value for key, value in desk.look_around(ctx).items() if key.startswith("terminal.")}
+    assert found == {"terminal.font": "Iosevka", "terminal.font_size": 13.5, "terminal.padding": 8,
+                     "terminal.cursor_shape": "beam", "terminal.cursor_blink": False}
+
+
+def test_what_the_theme_in_use_has_set_is_not_yours(ctx, monkeypatch):
+    settings = ctx.providers["gsettings"]
+    now = {f"{INTERFACE} font-name": "'Theme Sans 12'", f"{INTERFACE} cursor-theme": "'Mine'"}
+    monkeypatch.setattr(settings, "available", lambda: True)
+    monkeypatch.setattr(settings, "get", lambda keys: {key: now.get(key) for key in keys})
+    ctx.own_state.mkdir(parents=True)
+    (ctx.own_state / "state.json").write_text(json.dumps({"originals": {
+        f"gsettings {INTERFACE} font-name": {"before": "'Cantarell 11'", "ours": ["'Theme Sans 12'"]},
+        f"gsettings {INTERFACE} cursor-theme": {"before": "'Older'", "ours": ["'Theme arrow'"]}}}))
+    found = desk.look_around(ctx)
+    assert found["fonts.ui"] == "Cantarell" and found["cursor.theme"] == "Mine", "changed since by yourself: that is yours"
 
 
 # ---- cursors
@@ -389,6 +455,12 @@ class Driver:
     def closed(self) -> bool:
         return self.dialog is None
 
+    @staticmethod
+    def after(seconds: float):
+        """Time in which nothing may happen."""
+        end = time.monotonic() + seconds
+        return lambda: time.monotonic() > end
+
     def toast(self) -> str:
         """The words of all notices that are up."""
         from gi.repository import Adw
@@ -466,6 +538,165 @@ def narrow(d):
     yield lambda: not window._fold.get_child_revealed()
 
 
+def editing(d):
+    """What is typed counts at once, what is wrong is explained, and what changes nothing at the moment is grey."""
+    from gi.repository import Gtk
+    from onigiri.gui.scene import Look, arrange, terminal_lines
+
+    window, editor = d.window, d.window.editor
+    window.go("windows")
+    yield lambda: d.idle() and window.yours
+    rows = {row.field.key: row for row in window.page.rows}
+    gaps = rows["niri.gaps"]
+    assert "Yours: 12 px" in d.texts(gaps) and "Not changed" in d.texts(rows["niri.inactive_opacity"])
+    gaps.begin()
+    yield d.idle
+    spin = next(w for w in d.widgets(gaps) if isinstance(w, Gtk.SpinButton))
+    spin.set_text("21")
+    assert editor.get("niri.gaps") == 21, "nobody has to press Enter first"
+    spin.set_text("")
+    assert editor.get("niri.gaps") == 21 and spin.get_text() == ""
+    most = int(gaps.control.adjustment.get_upper())
+    spin.set_text(f"{most}9")
+    assert editor.get("niri.gaps") == most and spin.get_text() == f"{most}9", "it is not rewritten under your fingers"
+    spin.update()
+    assert spin.get_text() == str(most)
+    editor.set("niri.shadow", False)
+    assert not rows["niri.shadow_softness"].get_sensitive() and rows["niri.shadow"].get_sensitive()
+    editor.set("niri.shadow", True)
+    assert rows["niri.shadow_softness"].get_sensitive()
+    gaps.set_value("wide")
+    assert gaps._error.get_visible()
+    editor.undo()
+    editor.set("niri.gaps", 5)
+    assert not gaps._error.get_visible(), "the complaint goes with the value it was about"
+
+    window.go("prompt")
+    yield d.idle
+    row = next(row for row in window.page.rows if type(row.control).__name__ == "TextControl" and not row.is_set)
+    row.begin()
+    assert row.control.widget.get_visible() and not row.is_set
+    editor.save()
+    window.open_theme("nori")
+    assert not row._opened, "that was begun in another theme"
+
+    window.go("colors")
+    button = window.page.rows[2].control.widget
+    button.popup()
+    yield d.after(0.1)
+    button.editor.entry.set_text("#abc")
+    assert editor.get("colors.accent") != "#aabbcc", "it may still become a longer one"
+    button.editor.entry.emit("activate")
+    assert editor.get("colors.accent") == "#aabbcc"
+    button.editor.entry.set_text("#7bd")
+    button.popdown()
+    yield lambda: editor.get("colors.accent") == "#77bbdd"
+    editor.set_many({"colors.info": "#88aaff", "terminal.color4": "#88aaff"})
+    d.press("Let all follow")
+    assert not editor.is_set("colors.info") and not editor.is_set("terminal.color4") and editor.is_set("colors.accent")
+    editor.undo()
+    assert editor.is_set("colors.info") and editor.is_set("terminal.color4")
+    window.go("terminal")
+    window.activate_action("win.search", None)
+    assert window.page.id == "keys"
+
+    theme = editor.theme.with_values({"claude.spinner_verbs": ["Rolling"]})
+    assert "✻ Rolling…" in [run[0] for line in terminal_lines(Look(theme), 60, 9, "claude") for run in line]
+    tall = [arrange(Look(theme.with_values({"launcher.lines": lines})), 480, 740).launcher.h for lines in (None, 3, 8)]
+    assert tall[1] < tall[0] < tall[2]
+
+
+def closing(d):
+    """Closing waits for a change, and takes away nothing that nobody has read yet."""
+    window, gate, closed = d.window, threading.Event(), []
+
+    def full() -> None:
+        gate.wait(20)
+        raise OnigiriError("the disk is full")
+
+    assert window.change("Testing", full, print) and window._close(None)
+    window.close = lambda: closed.append(1)
+    assert not window.change("Something else", print, print)
+    yield d.shows("One thing at a time")
+    assert "Testing is not done yet" in d.texts(d.dialog)
+    d.dialog.force_close()
+    yield d.closed
+    gate.set()
+    yield d.shows("The disk is full.")
+    yield d.after(0.5)
+    assert not closed and d.dialog, "the reason has to be read first"
+    d.dialog.force_close()
+    yield d.closed
+
+    left = ["niri still has the gaps", "the font was changed by you"]
+    assert window.change("Testing", lambda: None, lambda _: window.tell_all("Not put back", left)) and window._close(None)
+    yield d.shows("Not put back")
+    assert "niri still has the gaps." in d.texts() and "The font was changed by you." not in d.texts(), "folded up at first"
+    yield d.after(0.5)
+    assert not closed
+    d.press("Close", window._told)
+    assert window.change("Testing", lambda: None, lambda _: None) and window._close(None)
+    yield lambda: closed == [1]
+
+    window.set_danger("Do not restart your computer yet")
+    for _ in range(2):  # Cancel is no answer to the question, so it is asked again
+        assert window._close(None)
+        yield d.shows("Close anyway")
+        d.press("Cancel", d.dialog)
+        yield d.closed
+    assert closed == [1]
+    window._close(None)
+    yield d.shows("Close anyway")
+    d.press("Close anyway", d.dialog)
+    yield lambda: closed == [1, 1]
+    assert not window._close(None)
+
+
+def memory(d):
+    """Dialogs that were closed are gone, also from memory, and nothing is painted again that looks the same."""
+    from onigiri.gui.colorpick import ColorEditor
+    from onigiri.gui.pages.backups import Look
+    from onigiri.gui.pages.keys import KeyDialog
+    from onigiri.gui.pages.themes import FromPicture, Import
+    from onigiri.gui.review import Review
+    from onigiri.gui.rows import Picker
+
+    window = d.window
+    made = window.engine.backup_now("mine")
+
+    def open_picker() -> None:
+        next(row for row in window.page.rows if row.field.key == "terminal.font").control.begin()
+
+    for page, begin in (("backups", lambda: window.page.look(made)), ("keys", lambda: window.page.edit(None)),
+                        ("terminal", open_picker), ("terminal", window.review), ("themes", lambda: window.page.shoot_new()),
+                        ("themes", lambda: window.page.shoot_import())):
+        window.go(page)
+        yield d.idle
+        begin()
+        yield lambda: d.dialog and d.idle()
+        d.dialog.close()
+        yield d.closed
+    cards = window.page.cards
+    before = {slug: card.preview._look for slug, card in cards.items()}
+    window.editor.set("colors.accent", "#5b8def")
+    assert [slug for slug, card in cards.items() if card.preview._look is not before[slug]] == ["ume"]
+    window.go("colors")
+    button = window.page.rows[2].control.widget
+    button.popup()
+    yield d.after(0.1)
+    assert button.editor
+    button.popdown()
+    yield lambda: not button.editor
+    kinds = (Look, KeyDialog, Picker, Review, FromPicture, Import, ColorEditor)
+
+    def left() -> list[str]:
+        gc.collect()
+        return [type(thing).__name__ for thing in gc.get_objects() if isinstance(thing, kinds)]
+
+    yield d.after(0.3)
+    assert not left(), f"still in memory: {left()}"
+
+
 def apply_and_undo(d):
     """The way everybody takes: change something, look at the review, apply, take it back."""
     window = d.window
@@ -489,9 +720,11 @@ def apply_and_undo(d):
     assert any("5b8def" in path.read_text() for path in colors)
     assert not [path for path in (d.home / ".config/btop").rglob("*onigiri*")]
     d.press("Undo", window.toasts)
-    yield d.shows("Undone. Your desktop is as it was before.")
+    yield d.shows("Undone.")
     yield d.idle
     assert kitty.read_bytes() == before and not window.engine.state()["history"]
+    window.go("backups")
+    yield d.shows("Your desktop as it was")
 
 
 def undo_after_your_own_edit(d):
@@ -501,6 +734,7 @@ def undo_after_your_own_edit(d):
     yield d.shows("Ume changes")
     d.press("Apply", d.dialog)
     yield lambda: d.closed() and d.idle()
+    assert not window.editor.library.is_user("ume"), "without edits an included theme does not become a copy of your own"
     kitty = d.home / ".config/kitty/kitty.conf"
     kitty.write_text(kitty.read_text() + "\n# mine\n")
     window.undo_apply()
@@ -510,6 +744,67 @@ def undo_after_your_own_edit(d):
     yield d.shows("Undone.")
     yield d.idle
     assert "# mine" not in kitty.read_text()
+
+
+def undo_in_two_steps(d):
+    """What cannot be put back right now is named, and stays on the list until it can."""
+    window, kitty = d.window, d.home / ".config/kitty"
+    before = (kitty / "kitty.conf").read_bytes()
+    window.review()
+    yield d.shows("Ume changes")
+    d.press("Apply", d.dialog)
+    yield lambda: d.closed() and d.idle()
+    kitty.chmod(0o500)
+    window.undo_apply()
+    yield lambda: d.idle() and "Not everything could be undone yet." in d.toast()
+    kitty.chmod(0o700)
+    assert "Not finished" in d.texts() and "kitty" in d.texts(window._told)
+    assert window.engine.state()["history"] and not window.in_use
+    assert "`onigiri" not in "".join(w.get_label() or "" for w in d.widgets(window._told) if hasattr(w, "get_label"))
+    window.go("backups")
+    yield d.shows("Undone, but not all of it")
+    d.press("Take it back")
+    yield d.shows("Go on undoing?")
+    d.press("Try again", d.dialog)
+    yield lambda: d.closed() and d.idle() and not window.engine.state()["history"]
+    assert (kitty / "kitty.conf").read_bytes() == before
+    yield lambda: "Undone." in d.toast()
+
+
+def undo_that_cannot_be_finished(d):
+    """Giving up the rest, or a backup that is damaged: the window must not promise what did not happen."""
+    window, kitty = d.window, d.home / ".config/kitty"
+
+    def apply():
+        window.review()
+        yield d.shows("Ume changes")
+        d.press("Apply", d.dialog)
+        yield lambda: d.closed() and d.idle() and window.engine.state()["history"]
+
+    yield from apply()
+    kitty.chmod(0o500)
+    window.undo_apply()
+    yield lambda: d.idle() and "Not everything could be undone yet." in d.toast()
+    window.undo_apply()
+    yield d.shows("Go on undoing?")
+    d.press("Leave the rest", d.dialog)
+    yield lambda: d.closed() and d.idle() and "The rest stays as it is now." in d.toast()
+    kitty.chmod(0o700)
+    told = d.texts(window._told)
+    assert "Left as it is" in told and "Take it back" not in told and not window.engine.state()["history"]
+
+    yield from apply()
+    applied = (kitty / "kitty.conf").read_bytes()
+    folder = d.ctx.own_data / "backups" / window.engine.state()["history"][-1]["backup"]
+    for file in folder.rglob("*"):
+        if file.is_file():
+            file.chmod(0o600)
+            file.write_bytes(b"broken")
+    window.undo_apply()
+    yield d.shows("Undo anyway?")
+    d.press("Undo anyway", d.dialog)
+    yield lambda: d.closed() and d.idle() and "There was nothing to put back." in d.toast()
+    assert "cannot be taken back" in d.texts(window._told) and (kitty / "kitty.conf").read_bytes() == applied
 
 
 def what_was_shown_is_what_is_applied(d):
@@ -580,9 +875,14 @@ def themes(d):
     dialog._mode.set_selected(2)
     yield lambda: d.idle() and dialog.theme is not dark
     assert dialog.theme.mode == "light"
+    window.editor.set_many({"niri.gaps": 7, "niri.border_active": "#ff0000", "terminal.cursor": "#00ff00"})
+    window.editor.save()
+    dialog._keep.set_active(True)
     d.press("Create theme", dialog)
     yield lambda: d.closed() and d.idle() and window.editor.theme.name == "Evening"
     assert window.editor.theme.wallpaper().is_file()
+    assert window.editor.get("niri.gaps") == 7 and not window.editor.is_set("niri.border_active")
+    assert not window.editor.is_set("terminal.cursor") or window.editor.get("terminal.cursor") != "#00ff00"
 
     act("delete", slug)
     yield d.shows("Delete Plain?")
@@ -590,8 +890,15 @@ def themes(d):
     yield lambda: d.idle() and slug not in library.slugs()
     (d.ctx.user_themes / "broken").mkdir()
     (d.ctx.user_themes / "broken/theme.toml").write_text("name = ")
+    secret = library.create("Secret", library.load("ume")).folder / "theme.toml"
+    secret.chmod(0)
     window.page.load()
-    yield d.shows("Cannot be loaded")
+    yield lambda: "Cannot be loaded" in d.texts() and f"cannot read {secret}" in d.texts()
+    assert "nori" in window.page.cards and "secret" not in window.page.cards
+    from onigiri.gui.window import first_theme
+
+    window.engine.state = lambda: {"theme": "secret", "history": [], "originals": {}}
+    assert first_theme(d.ctx, window.engine) not in ("secret", "broken")
 
 
 def hotkey_override(d):
@@ -616,6 +923,12 @@ def hotkey_override(d):
     page._search.set_text("")
     page._filter()
     yield d.shows("Not in use yet")
+    d.press("Apply hotkeys")
+    yield d.shows("Hotkeys come with a theme")
+    d.press("Only niri", d.dialog)
+    yield lambda: d.dialog and "Ume changes 1 app" in d.texts(d.dialog) and d.idle()
+    d.dialog.close()
+    yield d.closed
     d.press("Apply hotkeys")
     yield d.shows("Hotkeys come with a theme")
     d.press("Review Ume", d.dialog)
@@ -658,6 +971,21 @@ def hotkey_override(d):
     yield lambda: d.closed() and d.idle()
     assert "Mod+Shift+C" in keys.own_file(d.ctx).read_text() and "gaps 1\n" not in keys.own_file(d.ctx).read_text()
     assert window.editor.get("niri.gaps") == 1 and window.editor.dirty
+    window.save()
+    assert not window.in_use
+    engine = window.engine
+    engine.apply(engine.plan(window.editor.theme))
+    window.read_state()
+    assert window.in_use
+    window.editor.set("niri.gaps", 3)
+    window.save()
+    engine.apply(engine.plan(window.editor.theme, ["niri"]))
+    window.read_state()
+    assert not window.in_use, "with only the hotkeys applied, the rest of the theme is still to come"
+    window.editor.library.delete("ume")
+    window.look_at_disk()
+    assert not window.editor.is_set("niri.gaps") and not window.in_use, "the original is not what was applied"
+    window.editor.set("niri.gaps", 2)
     window.editor.undo()
     dialog = page.edit(next(b for b in page.found.binds if b.origin == "you" and b.combo.lower() == "mod+q"))
     yield d.idle
@@ -703,16 +1031,22 @@ def backups(d):
     yield lambda: d.idle() and "look.kdl" in d.texts(d.dialog)
     dialog = d.dialog
     dialog._fold.set_enable_expansion(True)
+    assert "Choose at least one app." in d.texts(dialog) and not dialog.button.is_sensitive()
     dialog._checks["kitty"].set_active(True)
     yield lambda: d.idle() and "Everything already is as in this backup." in d.texts(dialog)
     dialog._checks["niri"].set_active(True)
     yield lambda: d.idle() and "look.kdl" in d.texts(dialog)
+    engine, asked = window.engine, []
+    commit = engine.commit_restore
+    engine.commit_restore = lambda name, files, settings, only=None: asked.append(only) or commit(name, files, settings, only)
     d.press("Restore", dialog)
     yield d.shows("Restore this backup?")
     assert look.read_text() != before
     d.press("Restore", d.dialog)
     yield lambda: d.idle() and look.read_text() == before
+    assert sorted(asked[0]) == ["kitty", "niri"], "the engine has to know that this was not the whole backup"
     yield d.shows("Restored.")
+    yield d.shows("Restored a backup")
 
     store, file = window.engine.backups, d.home / "all.tar.gz"
     store.export(made.id, file)
@@ -723,7 +1057,18 @@ def backups(d):
     d.press("Delete", d.dialog)
     yield lambda: d.idle() and made.id not in {b.id for b in store.list()}
     page.import_file(file)
-    yield lambda: d.idle() and any(b.kind == "imported" for b in store.list())
+    yield lambda: d.idle() and any(b.kind == "imported" for b in store.list()) and ", imported" in d.texts()
+    look.write_text(before.replace("gaps", "// gaps"))
+    page.look(next(b for b in store.list() if b.kind == "imported"))
+    yield lambda: d.idle() and d.dialog.button.is_sensitive()
+    d.press("Restore", d.dialog)
+    yield d.shows("Restore this backup?")
+    assert "can start programs: look.kdl. Restore it only if you trust whoever made it." in d.texts(d.dialog)
+    d.dialog.close()
+    yield lambda: d.button("Restore", d.dialog)
+    d.dialog.close()
+    yield d.closed
+    look.write_text(before)
     needed = window.engine.state()["history"][-1]["backup"]
     page.look(store.load(needed))
     yield d.idle
@@ -737,23 +1082,85 @@ def backups(d):
     yield lambda: d.idle() and look.read_text() != before
     window.go("checkup")
     yield lambda: d.idle() and "themes load fine" in d.texts()
+    from onigiri.doctor import Finding
+
+    row = window.page._row(Finding("warn", "something changed", "Put it back with: onigiri apply"))
+    said = [w.get_label() for w in d.widgets(row) if hasattr(w, "get_label")]
+    assert "Review" in said and not [text for text in said if text and "onigiri apply" in text], "a button instead of a command"
+
+
+def once(function):
+    """Really done the first time, and the same answer from then on: drawing the splash takes seconds."""
+    answers: list = []
+
+    def instead(self, *args, **more):
+        if not answers:
+            answers.append(function(self, *args, **more))
+        return answers[0]
+
+    return instead
 
 
 def boot(d):
     """Nothing starts by itself, nothing is installed without a check of exactly this look, and danger is hard to miss."""
+    from onigiri.boot.client import Boot
     from onigiri.errors import BootError
+    from onigiri.gui.pages.boot import look_of
 
     window, log = d.window, d.ctx.runner.log
     asked = lambda: [entry[2] for entry in log if entry[0] == "pkexec"]  # noqa: E731
+    for name in ("build", "preview_menu", "preview_splash"):
+        setattr(Boot, name, once(getattr(Boot, name)))
+    Boot.supported = lambda self: {"menu": None, "splash": None}  # as on a computer that has everything but the helper
+    Boot.helper_problem = lambda self: "The boot helper is not installed."
     window.go("boot")
     page = window.page
     yield lambda: d.idle() and page.film.frames and page._menu.get_paintable()
-    page._looked(({"menu": None, "splash": None}, None))  # as on a computer that has everything
+    assert page._helper_group.get_visible()
+    Boot.helper_problem = lambda self: None  # somebody installs it in a terminal and comes back
+    window.look_at_disk()
+    yield lambda: d.idle() and not page._helper_group.get_visible()
+    page._which.set_active_name("splash")
+    assert not page.film._ticks, "it rests where animations are switched off"
+    d.press("Play")
+    yield lambda: page.film._ticks
+    window.go("colors")
+    yield lambda: not page.film._ticks
+    window.go("boot")
+    yield lambda: page.film._ticks
+    d.press("Pause")
+    assert not page.film._ticks, "nothing moves, so nothing is drawn"
+    page._which.set_active_name("menu")
+
+    gate, photo = threading.Event(), d.home / "Pictures/evening.png"
+    Boot.vm_preview = lambda self, request: gate.wait(20) and photo
+    page.try_out()
+    window.editor.set("terminal.background", "#101820")  # the menu uses it too
+    gate.set()
+    yield lambda: d.idle() and "The look has changed since you tried it" in d.toast()
+    assert not page._photo
+    window.editor.undo()
+    yield d.idle
+    page.try_out()
+    yield lambda: d.idle() and "A photo of the real boot menu" in d.texts()
+    page._which.set_active_name("splash")
+    assert "A photo" not in d.texts()
+    page._which.set_active_name("menu")
+    assert "A photo of the real boot menu" in d.texts()
+    theme = window.editor.theme.with_values({"wallpaper.path": str(photo)})
+    look = look_of(theme)
+    os.utime(photo, (1, 1))
+    assert look_of(theme) != look, "another picture under the same name is another look"
+
     assert not asked() and not page._install.is_sensitive()
     page.install()
     assert d.closed(), "without a check there is nothing to install"
     d.press("Check")
+    page._run("Checking once more", print, print)
+    yield d.shows("One thing at a time")
+    d.dialog.force_close()
     yield d.shows("All checks passed")
+    yield d.idle
     assert asked() == ["check"] and page._install.is_sensitive()
     window.editor.set("boot.splash_style", "ring")
     assert not page._install.is_sensitive(), "another look needs another check"
@@ -878,8 +1285,6 @@ def somebody_else(d):
 
 def mishaps(d):
     """Errors are told, and the window goes on working."""
-    from gi.repository import GLib
-
     window = d.window
 
     def broken() -> bool:
@@ -892,9 +1297,12 @@ def mishaps(d):
     window.jobs.look("x", broken, print)
     yield d.shows("Something unexpected went wrong")
     d.dialog.force_close()
-    (d.home / ".config/niri/config.kdl").write_text("binds { Mod+T {")
+    config = d.home / ".config/niri/config.kdl"
+    before = config.read_text()
+    config.write_text("binds { Mod+T {")
     window.go("keys")
     yield d.shows("The hotkeys cannot be read")
+    config.write_text(before)
     window.engine.interrupted = lambda: True
     window.engine.recover = lambda: "An earlier change was cut off; everything is back as it was before it."
     window.read_state()
@@ -910,16 +1318,50 @@ def mishaps(d):
     d.dialog.force_close()
     made = window.editor.library.create("Gone soon", window.editor.snapshot())
     window.open_theme(made.slug)
+    window.review()
+    yield lambda: d.idle() and d.button("Apply", d.dialog).is_sensitive()
+    (made.folder / "theme.toml").write_text("name = ")  # somebody breaks it while it is being looked at
+    d.press("Apply", d.dialog)
+    yield d.shows("Nothing was applied")
+    assert not window.engine.state()["history"]
+    d.dialog.force_close()
+    yield d.closed
+    window.editor.library.save(made)
+    window.look_at_disk()
+    yield d.idle
+
+    from onigiri import images
+
+    gate = threading.Event()
+    images.check_image = lambda path: gate.wait(20)
+    window.go("wallpaper")
+    window.page.set(d.home / "Pictures/evening.png")
+    window.open_theme("nori")
+    gate.set()
+    yield lambda: d.idle() and window.editor.theme.slug == "nori"
+    assert not window.editor.dirty, "the picture was meant for the theme that was open then"
+
+    from onigiri.gui import app
+
+    app.NEEDED = (99, 0)
+    with pytest.raises(OnigiriError, match="needs libadwaita 99.0 or newer"):
+        app.run(d.ctx)
+
+    window.open_theme(made.slug)
     window.editor.set("niri.gaps", 3)
     shutil.rmtree(made.folder)  # somebody deletes it while it has unsaved edits: they can still be given up
     window.settle(lambda: window.open_theme("ume"))
     yield d.shows("Save your edits first?")
     d.press("Do not save", d.dialog)
     yield lambda: d.closed() and window.editor.theme.slug == "ume"
-    GLib.idle_add(lambda: False)
+    d.ctx.own_state.mkdir(parents=True, exist_ok=True)
+    (d.ctx.own_state / "state.json").write_text('{"theme": ')
+    window.look_at_disk()
+    assert "notes are damaged" in window._banner.get_title() and window._banner.get_revealed()
 
 
-SCENARIOS = {f.__name__: f for f in (every_page, narrow, apply_and_undo, undo_after_your_own_edit,
+SCENARIOS = {f.__name__: f for f in (every_page, narrow, editing, closing, memory, apply_and_undo, undo_after_your_own_edit,
+                                     undo_in_two_steps, undo_that_cannot_be_finished,
                                      what_was_shown_is_what_is_applied, themes, hotkey_override, backups, boot, somebody_else,
                                      mishaps)}
 STEP_SECONDS = 25
@@ -951,12 +1393,12 @@ def play(name: str) -> int:
 
         def step() -> bool:
             try:
-                if not waiting["for"]():
+                if waiting["for"]():
+                    waiting.update({"for": next(steps), "since": time.monotonic()})
+                else:
                     late = time.monotonic() - waiting["since"] > STEP_SECONDS
                     assert not late, f"waited in vain at line {steps.gi_frame.f_lineno}:\n{driver.texts()}"
-                    return True
-                waiting.update({"for": next(steps), "since": time.monotonic()})
-                return True
+                GLib.timeout_add(15, step)  # not a timer that repeats: looking may take longer, and the window would starve
             except StopIteration:
                 finish(0)
             except BaseException:

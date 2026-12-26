@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import shlex
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from onigiri import __version__
 from onigiri.ctx import Ctx
 from onigiri.errors import OnigiriError, ThemeError
+from onigiri.stage import count, visible
 
 if TYPE_CHECKING:
+    from onigiri.backup import Backup, Backups
     from onigiri.engine import Engine, Outcome
+    from onigiri.stage import SettingChange
     from onigiri.theme import Theme
 
 EXAMPLES = """\
@@ -92,6 +96,24 @@ def clean(text: str) -> str:
     return "".join(ch for ch in text if unicodedata.category(ch)[0] != "C")
 
 
+def line(text: str) -> str:
+    return visible(text).replace("\n", "\\n")
+
+
+def place(ctx: Ctx, path: Path | str) -> str:
+    return visible(ctx.tilde(path))
+
+
+def names(text: str | None) -> list[str] | None:
+    """--only kitty,niri"""
+    if text is None:
+        return None
+    found = [name.strip() for name in text.split(",") if name.strip()]
+    if not found:  # an empty variable in a script must not mean "all of them"
+        raise OnigiriError("--only and --skip need the name of a target", "See `onigiri targets`.")
+    return found
+
+
 def confirm(question: str, args: argparse.Namespace) -> bool:
     if getattr(args, "yes", False):
         return True
@@ -148,7 +170,8 @@ def cmd_list(ctx: Ctx, args: argparse.Namespace) -> int:
         return 0
     width = max((len(t.slug) for t in rows), default=0)
     for theme in rows:
-        colors = "".join(out.swatch(theme[f"colors.{c}"]) for c in ("background", "surface", "text", "accent", "secondary", "success"))
+        colors = "".join(out.swatch(theme[f"colors.{name}"])
+                         for name in ("background", "surface", "text", "accent", "secondary", "success"))
         mark = out.good("●") if theme.slug == now else " "
         kind = "" if theme.builtin else out.dim(" (yours)")
         say(f"{mark} {out.bold(theme.slug.ljust(width))}  {colors}  {clean(theme.description) or theme.mode}{kind}")
@@ -161,8 +184,8 @@ def _shown(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, list):
-        return ", ".join(value)
-    return str(value)
+        return visible(", ".join(value))
+    return visible(str(value))
 
 
 def cmd_show(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -174,7 +197,7 @@ def cmd_show(ctx: Ctx, args: argparse.Namespace) -> int:
         return 0
     say(out.bold(clean(theme.name)), out.dim(f"({theme.slug}, {theme.mode})"), clean(theme.description))
     for warning in theme.warnings:
-        note(out.warn(f"! {warning}"))
+        note(out.warn(f"! {clean(warning)}"))
     for section, specs in schema.by_section().items():
         rows = [s for s in specs if s.key in theme.values or (args.all and s.kind != "map")]
         if not rows:
@@ -184,10 +207,11 @@ def cmd_show(ctx: Ctx, args: argparse.Namespace) -> int:
             value = theme.get(spec.key)
             if spec.kind == "map":
                 for name, action in value.items():
-                    say(f"  {name:<28} {action}")
+                    say(f"  {visible(name):<28} {visible(action)}")
                 continue
             swatch = out.swatch(value) + " " if spec.kind == "color" and value and out.fancy else ""
-            say(f"  {spec.key:<28} {swatch}{_shown(value)}{'' if spec.key in theme.values else out.dim('  (derived)')}")
+            derived = "" if spec.key in theme.values else out.dim("  (derived)")
+            say(f"  {spec.key:<28} {swatch}{_shown(value)}{derived}")
     return 0
 
 
@@ -212,11 +236,8 @@ def cmd_new(ctx: Ctx, args: argparse.Namespace) -> int:
         from onigiri import images
 
         image = Path(args.image).expanduser().resolve()
-        values = images.palette(image, args.mode)
-        base = lib.load(args.base) if args.base else None
-        start = parse('[colors]\nbackground="#000"\ntext="#fff"\naccent="#f00"\n', "new")
-        kept = {k: v for k, v in base.values.items() if not k.startswith(("colors.", "terminal.color"))} if base else {}
-        theme = start.with_values({**kept, **values, "wallpaper.path": str(image)})
+        start = lib.load(args.base) if args.base else parse('[colors]\nbackground="#000"\ntext="#fff"\naccent="#f00"\n', "new")
+        theme = start.repainted({**images.palette(image, args.mode), "wallpaper.path": str(image)})
     else:
         theme = lib.load(args.base or current_slug(ctx))
     made = lib.create(args.name, theme)
@@ -226,9 +247,12 @@ def cmd_new(ctx: Ctx, args: argparse.Namespace) -> int:
 
 def cmd_set(ctx: Ctx, args: argparse.Namespace) -> int:
     from onigiri import schema
+    from onigiri.theme import given_up
 
     lib = library(ctx)
     theme = lib.load(current_slug(ctx, args.theme))
+    for warning in theme.warnings:
+        note(out.warn(f"! {clean(warning)}"))
     changes: dict[str, Any] = {}
     for pair in args.settings:
         key, equals, value = pair.partition("=")
@@ -239,11 +263,16 @@ def cmd_set(ctx: Ctx, args: argparse.Namespace) -> int:
             raise OnigiriError(f"{pair!r} is not of the form setting=value", "Example: onigiri set accent=#e46767")
         else:
             changes[spec.key] = spec.parse(value)
-    was_builtin = theme.builtin
     saved = lib.save(theme.with_values(changes))
     for key in changes:
         say(f"{key} = {_shown(saved.get(key))}")
-    if was_builtin:
+    lost = given_up(theme, saved, changes)
+    if lost:
+        say(out.dim(f"Automatic again, because they could not be read any more: {', '.join(lost)}"))
+    for text, ground in saved.hard_to_read():
+        if text in changes or ground in changes:
+            note(out.warn(f"! {text} is hard to read on {ground}"))
+    if theme.builtin:
         say(out.dim(f"This made your own copy of {theme.slug}. Go back to the original with: onigiri reset {theme.slug}"))
     if args.apply:
         return _apply(ctx, saved, args)
@@ -263,6 +292,7 @@ def cmd_get(ctx: Ctx, args: argparse.Namespace) -> int:
 
 
 def cmd_edit(ctx: Ctx, args: argparse.Namespace) -> int:
+    from onigiri import fsio
     from onigiri import theme as t
 
     lib = library(ctx)
@@ -272,7 +302,7 @@ def cmd_edit(ctx: Ctx, args: argparse.Namespace) -> int:
         theme = lib.save(theme)
         say(out.dim(f"Editing your own copy of {slug}. Go back with: onigiri reset {slug}"))
     path = ctx.user_themes / slug / "theme.toml"
-    before = path.read_text()
+    before = path.read_bytes()
     editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano")
     import subprocess
 
@@ -284,15 +314,18 @@ def cmd_edit(ctx: Ctx, args: argparse.Namespace) -> int:
         if code:
             raise OnigiriError(f"the editor ended with error {code}")
         try:
-            t.parse(path.read_text(), slug, folder=path.parent)
+            t.parse(path.read_text(encoding="utf-8"), slug, folder=path.parent)
         except (ThemeError, UnicodeDecodeError) as error:
             note(out.bad(str(error)))
             if sys.stdin.isatty() and input("Edit again? [Y/n] ").strip().lower() not in ("n", "no"):
                 continue
-            path.write_text(before)
-            raise OnigiriError("your changes were not kept, because the theme would not load") from None
+            rejected = path.with_name("theme.toml.rejected")
+            fsio.atomic_write(rejected, path.read_bytes())
+            fsio.atomic_write(path, before)
+            raise OnigiriError("the theme would not load, so the old one is back",
+                               f"Your text is in {place(ctx, rejected)}") from None
         break
-    say("Saved." if path.read_text() != before else "Nothing changed.")
+    say("Saved." if path.read_bytes() != before else "Nothing changed.")
     return 0
 
 
@@ -311,7 +344,13 @@ def cmd_reset(ctx: Ctx, args: argparse.Namespace) -> int:
 def cmd_export(ctx: Ctx, args: argparse.Namespace) -> int:
     from onigiri import share
 
-    say(str(share.export_theme(ctx, current_slug(ctx, args.theme), Path(args.to).expanduser())))
+    made = share.export_theme(ctx, current_slug(ctx, args.theme), Path(args.to).expanduser())
+    say(visible(str(made)))
+    commands = share.inspect_theme(ctx, made).commands
+    if commands:
+        note(out.warn("Its hotkeys start these programs. Make sure that no password, token or name is in there:"))
+        for combo, action in commands.items():
+            note(f"  {visible(combo):<24} {visible(action)}")
     return 0
 
 
@@ -323,14 +362,15 @@ def cmd_import(ctx: Ctx, args: argparse.Namespace) -> int:
     if incoming.commands:
         note(out.warn(f"This theme has {len(incoming.commands)} hotkeys that start programs:"))
         for combo, action in incoming.commands.items():
-            note(f"  {clean(combo):<24} {clean(action)}")
+            note(f"  {visible(combo):<24} {visible(action)}")
         note("They are kept, as you asked." if args.allow_commands else
              "They are left out. If you trust whoever made it: --allow-commands")
-    others = {combo: action for combo, action in (incoming.theme.get("keys.binds") or {}).items() if combo not in incoming.commands}
+    binds = incoming.theme.get("keys.binds") or {}
+    others = {combo: action for combo, action in binds.items() if combo not in incoming.commands}
     if others:
         note(f"It also changes {len(others)} other hotkeys:")
         for combo, action in others.items():
-            note(f"  {clean(combo):<24} {clean(action)}")
+            note(f"  {visible(combo):<24} {visible(action)}")
     for warning in incoming.theme.warnings:
         note(out.warn(f"! {clean(warning)}"))
     theme = share.import_theme(ctx, incoming, allow_commands=args.allow_commands, name=args.name)
@@ -339,38 +379,58 @@ def cmd_import(ctx: Ctx, args: argparse.Namespace) -> int:
 
 
 # ---- applying
+def _changes(files: int, settings: int) -> str:
+    return f"{count(files, 'file')} and {count(settings, 'setting')}"
+
+
 def _report(outcome: Outcome) -> None:
     for message in outcome.messages:
-        say(out.dim(f"  {message}"))
+        say(out.dim(f"  {visible(message)}"))
+
+
+def _went_back(outcome: Outcome, words: str) -> int:
+    """Undo, eject and restore do as much as they can. It only counts as a success if nothing is left."""
+    if outcome.left:
+        say(out.warn("! ") + f"Not finished. {_changes(outcome.files, outcome.settings)} went back. This did not:")
+        for text in (*outcome.left, outcome.again):
+            say(f"  {visible(text)}")
+    elif outcome.files or outcome.settings or not outcome.messages:
+        say(out.good("✓ ") + words)
+    _report(outcome)
+    return 1 if outcome.left else 0
+
+
+def _setting(change: SettingChange) -> str:
+    before, after = ("not set" if value is None else line(value) for value in (change.before, change.after))
+    return f"{change.provider}: {line(change.key)}: {before} → {after}"
 
 
 def _apply(ctx: Ctx, theme: Theme, args: argparse.Namespace) -> int:
-    only = args.only.split(",") if getattr(args, "only", None) else None
-    skip = args.skip.split(",") if getattr(args, "skip", None) else []
+    only, skip = names(getattr(args, "only", None)), names(getattr(args, "skip", None)) or []
     work = engine(ctx)
     plan = work.plan(theme, only, skip)
     for problem in plan.problems:
-        note((out.bad("✗") if problem.fatal else out.warn("!")) + f" {problem.target}: {problem.message}"
-             + (f"\n  {problem.hint}" if problem.hint else ""))
+        note((out.bad("✗") if problem.fatal else out.warn("!")) + f" {problem.target}: {visible(problem.message)}"
+             + (f"\n  {visible(problem.hint)}" if problem.hint else ""))
     for text in plan.notes:
-        note(out.warn("! ") + text)
+        note(out.warn("! ") + visible(text))
     if only:
         for name, reason in plan.absent.items():
             note(out.warn(f"! {name}: {reason}"))
     if args.dry_run:
         for change in plan.files:
-            say(out.diff(change.diff(ctx)) if not args.short else f"{change.kind:<7} {ctx.tilde(change.path)}")
+            say(out.diff(change.diff(ctx)) if not args.short else f"{change.kind:<7} {place(ctx, change.path)}")
         for setting in plan.settings:
-            say(f"{setting.provider}: {setting.key}: {setting.before} → {setting.after}")
-        say(out.bold(f"{len(plan.files)} files and {len(plan.settings)} settings would change. Nothing was written."))
+            say(_setting(setting))
+        say(out.bold(f"{_changes(len(plan.files), len(plan.settings))} would change. Nothing was written."))
         return 1 if plan.fatal else 0
     if plan.empty and not plan.fatal:
-        work.apply(plan)
+        _report(work.apply(plan))
         say(f"{theme.slug} is already in place. Nothing to do.")
         return 0
     outcome = work.apply(plan)
-    say(out.good("✓ ") + f"{out.bold(clean(theme.name))} applied: {outcome.files} files, {outcome.settings} settings, "
-        f"{len(plan.targets)} apps checked.")
+    say(out.good("✓ ") + f"{out.bold(clean(theme.name))} applied: {_changes(outcome.files, outcome.settings)}, "
+        f"{count(len(plan.targets), 'app')} checked.")
     _report(outcome)
     say(out.dim("  Take it back with: onigiri undo"))
     return 0
@@ -382,9 +442,7 @@ def cmd_apply(ctx: Ctx, args: argparse.Namespace) -> int:
 
 def cmd_undo(ctx: Ctx, args: argparse.Namespace) -> int:
     outcome = engine(ctx).undo(force=args.force)
-    say(out.good("✓ ") + f"Undone: {outcome.files} files and {outcome.settings} settings are as they were.")
-    _report(outcome)
-    return 0
+    return _went_back(outcome, f"Undone: {_changes(outcome.files, outcome.settings)} went back.")
 
 
 def cmd_eject(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -392,9 +450,8 @@ def cmd_eject(ctx: Ctx, args: argparse.Namespace) -> int:
     if not confirm("Go on?", args):
         return 1
     outcome = engine(ctx).eject()
-    say(out.good("✓ ") + f"Removed from {outcome.files} files. (onigiri undo brings it back)")
-    _report(outcome)
-    return 0
+    return _went_back(outcome, f"Removed from {count(outcome.files, 'file')}. (onigiri undo brings it back)" if outcome.backup
+                      else "There was nothing of Onigiri in your configs.")
 
 
 def cmd_targets(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -402,8 +459,8 @@ def cmd_targets(ctx: Ctx, args: argparse.Namespace) -> int:
 
     rows = [(t, t.detect(ctx)) for t in all_targets()]
     if args.json:
-        say(json.dumps([{"id": t.id, "name": t.name, "section": t.section, "summary": t.summary, "available": not why, "reason": why}
-                        for t, why in rows], indent=1))
+        say(json.dumps([{"id": t.id, "name": t.name, "section": t.section, "summary": t.summary,
+                         "available": not why, "reason": why} for t, why in rows], indent=1))
         return 0
     for target, why in sorted(rows, key=lambda row: bool(row[1])):
         mark = out.good("✓") if not why else out.dim("-")
@@ -418,22 +475,39 @@ def cmd_status(ctx: Ctx, args: argparse.Namespace) -> int:
     state = work.state()
     if work.interrupted():
         say(out.warn("! The last change was cut off. Run `onigiri recover` to put things back."))
-    say(f"Theme     {state['theme'] or 'none yet'}")
+    if work.damaged():
+        say(out.warn("! Onigiri's own notes are damaged, so undo is not possible. "
+                     "Your backups are not affected: onigiri backup list"))
+    for text in work.unfinished():
+        say(out.warn(f"! Not finished: undo of “{visible(text)}. Run `onigiri undo` again."))
+    say(f"Theme     {clean(state['theme']) or 'none yet'}")
     if state["theme"]:
-        plan = work.plan(library(ctx).load(state["theme"]))
-        drift = "" if plan.empty else f"{len(plan.files)} files and {len(plan.settings)} settings differ from the theme"
-        say(f"In place  {out.good('yes') if not drift else out.warn(drift + ' (onigiri apply --dry-run)')}")
+        say(f"In place  {_in_place(ctx, work, state['theme'])}")
+    elif work.traces():
+        say(out.warn("! Something of an earlier theme is left in your configs. Take it out with `onigiri eject`."))
     say(f"Apps      {sum(1 for t in all_targets() if t.detect(ctx) is None)} can be themed (onigiri targets)")
     backups = work.backups.list()
     say(f"Backups   {len(backups)}" + (f", newest {when(backups[0].created)}" if backups else ""))
-    say(f"Undo      {len(state['history'])} steps")
+    say(f"Undo      {count(len(state['history']), 'step')}")
     return 0
+
+
+def _in_place(ctx: Ctx, work: Engine, slug: str) -> str:
+    try:
+        plan = work.plan(library(ctx).load(slug))
+    except OnigiriError as error:
+        return out.warn(f"nobody knows: {visible(error.message)}")
+    if plan.fatal:
+        return out.warn(f"nobody knows: {plan.fatal[0].target}: {visible(plan.fatal[0].message)} (onigiri doctor)")
+    if plan.empty:
+        return out.good("yes")
+    return out.warn(f"not all of it: {_changes(len(plan.files), len(plan.settings))} to go (onigiri apply --dry-run)")
 
 
 def cmd_recover(ctx: Ctx, args: argparse.Namespace) -> int:
     work = engine(ctx)
     with work.lock():
-        say(work.recover() or "Nothing was cut off. All is well.")
+        say(visible(work.recover()) or "Nothing was cut off. All is well.")
     return 0
 
 
@@ -453,9 +527,9 @@ def cmd_keys(ctx: Ctx, args: argparse.Namespace) -> int:
             if args.filter and args.filter.lower() not in f"{bind.combo} {bind.title} {bind.action}".lower():
                 continue
             mark = {"config": " ", "theme": out.warn("t"), "you": out.good("*")}[bind.origin]
-            say(f"{mark} {out.bold(bind.combo.ljust(30))} {bind.title}")
+            say(f"{mark} {out.bold(visible(bind.combo).ljust(30))} {visible(bind.title)}")
         for warning in keys.warnings(ctx, binds):
-            note(out.warn(f"! {warning}"))
+            note(out.warn(f"! {visible(warning)}"))
         return 0
     if args.action == "set":
         combo, action = keys.check_combo(args.combo), keys.check_action(args.bind)
@@ -464,7 +538,7 @@ def cmd_keys(ctx: Ctx, args: argparse.Namespace) -> int:
             library(ctx).save(theme.with_values({"keys.binds": {**(theme.get("keys.binds") or {}), combo: action}}))
         else:
             store.set(combo, action)
-        say(f"{combo} → {action}")
+        say(f"{combo} → {visible(action)}")
     elif args.action == "off":
         store.disable(keys.check_combo(args.combo))
         say(f"{args.combo} is off")
@@ -484,11 +558,11 @@ def cmd_backup(ctx: Ctx, args: argparse.Namespace) -> int:
     work = engine(ctx)
     store = work.backups
     if args.action == "create":
-        made = work.backup_now(" ".join(args.note), args.only.split(",") if args.only else None)
-        say(out.good("✓ ") + f"Backup {out.bold(made.id)}: {sum(1 for e in made.entries if e.sha256)} files ({size(made.size)}), "
-            f"{len(made.settings)} settings")
+        made = work.backup_now(" ".join(args.note), names(args.only))
+        say(out.good("✓ ") + f"Backup {out.bold(made.id)}: {count(len(made.held), 'file')} ({size(made.size)}), "
+            f"{count(len(made.settings), 'setting')}")
         for text in made.skipped:
-            note(out.warn(f"! left out {text}"))
+            note(out.warn(f"! left out {visible(text)}"))
         if args.boot:
             from onigiri.boot.client import Boot
 
@@ -498,54 +572,84 @@ def cmd_backup(ctx: Ctx, args: argparse.Namespace) -> int:
         backups = store.list()
         if args.json:
             say(json.dumps([{"id": b.id, "created": b.created, "kind": b.kind, "note": b.note, "theme": b.theme, "size": b.size,
-                             "files": len(b.entries)} for b in backups], indent=1))
+                             "files": len(b.held)} for b in backups], indent=1))
             return 0
         if not backups:
             say("No backups yet. Make one with: onigiri backup create")
         for b in backups:
-            say(f"{out.bold(b.id)}  {when(b.created)}  {b.kind:<8} {len(b.entries):>4} files {size(b.size):>8}  {clean(b.note)}")
+            say(f"{out.bold(b.id)}  {when(b.created)}  {b.kind:<8} {len(b.held):>4} files {size(b.size):>8}  {clean(b.note)}")
     elif args.action == "show":
         b = store.load(args.id)
         say(f"{out.bold(b.id)}  {when(b.created)}  {b.kind}  {clean(b.note)}")
         for entry in b.entries:
-            say(f"  {ctx.tilde(store.path_of(entry))}" + ("" if entry.sha256 else out.dim("  (did not exist)")))
+            say(f"  {place(ctx, store.path_of(entry))}" + ("" if entry.sha256 else out.dim("  (did not exist)")))
         for provider, key, value in b.settings:
-            say(f"  {provider}: {key} = {clean(str(value))}")
+            say(f"  {line(provider)}: {line(key)} = {'not set' if value is None else line(value)}")
+        for text in b.skipped:
+            say(out.warn(f"! not in it: {visible(text)}"))
+        _warn_about_programs(ctx, store, b, map(store.path_of, b.entries))
     elif args.action in ("diff", "restore"):
-        backup_id = store.load(args.id).id
-        files, settings = work.restore(backup_id, args.only.split(",") if args.only else None)
-        if not files and not settings:
-            say("Everything already is as in this backup.")
-            return 0
-        for change in files:
-            say(out.diff(change.diff(ctx)) if args.action == "diff" else f"  {change.kind:<7} {ctx.tilde(change.path)}")
-        for setting in settings:
-            say(f"  {setting.provider}: {setting.key}: {clean(str(setting.before))} → {clean(str(setting.after))}")
-        if args.action == "diff":
-            return 0
-        if not confirm(f"Restore these {len(files)} files and {len(settings)} settings?", args):
-            return 1
-        outcome = work.commit_restore(backup_id, files, settings)
-        say(out.good("✓ ") + "Restored. (onigiri undo takes this back)")
-        _report(outcome)
+        return _restore(ctx, work, store.load(args.id), args)
     elif args.action == "delete":
-        b = store.load(args.id)
-        if any(h["backup"] == b.id for h in work.state()["history"]):
-            raise OnigiriError(f"{b.id} is needed for `onigiri undo`")
-        if not confirm(f"Delete the backup {b.id} ({clean(b.note) or b.kind}) for good?", args):
+        try:
+            b = store.load(args.id)
+            backup_id, what = b.id, clean(b.note) or b.kind
+        except OnigiriError:
+            if not store.holds(args.id):
+                raise
+            backup_id, what = args.id, "damaged"
+        if not confirm(f"Delete the backup {backup_id} ({what}) for good?", args):
             return 1
-        store.delete(b.id)
+        store.delete(backup_id)
         say("Deleted.")
     elif args.action == "prune":
-        gone = store.prune(args.keep, protect=[h["backup"] for h in work.state()["history"]])
-        say(f"Deleted {gone} old automatic backups.")
+        say(f"Deleted {store.prune(args.keep)} old automatic backups.")
     elif args.action == "export":
-        say(str(store.export(args.id, Path(args.to).expanduser())))
+        say(visible(str(store.export(args.id, Path(args.to).expanduser()))))
         note(out.dim("It holds your configs in readable form. Look through it before you share it."))
     elif args.action == "import":
         made = store.import_(Path(args.file).expanduser())
         say(f"Imported as {out.bold(made.id)}. Look at it with: onigiri backup diff {made.id}")
+        _warn_about_programs(ctx, store, made, map(store.path_of, made.entries))
     return 0
+
+
+def _warn_about_programs(ctx: Ctx, store: Backups, backup: Backup, paths: Iterable[Path]) -> None:
+    """Somebody else's configs can do more than look different."""
+    if backup.kind != "imported":
+        return
+    able = {store.path_of(entry) for entry in backup.held if store.can_run(entry)} & set(paths)
+    if able:
+        note(out.warn(f"! This backup was imported, and {len(able)} of these files can start programs. "
+                      "Restore it only if you trust whoever made it. They are:"))
+        for folder, group in itertools.groupby(sorted(able, key=lambda path: (path.parent, path.name)), lambda path: path.parent):
+            note(f"  {place(ctx, folder)}: {', '.join(place(ctx, path.name) for path in group)}")
+
+
+def _restore(ctx: Ctx, work: Engine, backup: Backup, args: argparse.Namespace) -> int:
+    only = names(args.only)
+    back = work.restore(backup.id, only)
+    for change in back.files:
+        say(out.diff(change.diff(ctx)) if args.action == "diff" else f"  {change.kind:<7} {place(ctx, change.path)}")
+    for setting in back.settings:
+        say(f"  {_setting(setting)}")
+    if args.action == "diff":
+        for text in back.left + back.notes:
+            note(out.warn(f"! {visible(text)}"))
+    if not back.files and not back.settings:
+        say("Everything else already is as in this backup." if back.left else "Everything already is as in this backup.")
+    else:
+        _warn_about_programs(ctx, work.backups, backup, (change.path for change in back.files))
+    if args.action == "diff":
+        return 0
+    if (back.files or back.settings) and not confirm(
+            f"Restore {_changes(len(back.files), len(back.settings))}?", args):
+        return 1
+    outcome = work.commit_restore(backup.id, back.files, back.settings, only)  # also if nothing differs, for the theme in use
+    if not outcome.backup and not outcome.left:
+        _report(outcome)
+        return 0
+    return _went_back(outcome, "Restored. (onigiri undo takes this back)")
 
 
 # ---- boot
@@ -580,7 +684,8 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
         if args.action == "backup":
             say(out.good("✓ ") + f"Boot backup {boot.backup(' '.join(args.note)).get('id', '')}")
             return 0
-        what = f"Bring back the boot {' and '.join(parts)} from before Onigiri?" if args.action == "undo" else f"Restore {args.id}?"
+        what = (f"Bring back the boot {' and '.join(parts)} from before Onigiri?" if args.action == "undo"
+                else f"Restore {args.id}?")
         if not confirm(what, args):
             return 1
         return finished(boot.undo(parts) if args.action == "undo" else boot.restore(args.id), "Done.")
@@ -622,7 +727,7 @@ def cmd_doctor(ctx: Ctx, args: argparse.Namespace) -> int:
     worst = 0
     for finding in examine(ctx):
         mark = {"ok": out.good("✓"), "warn": out.warn("!"), "bad": out.bad("✗")}[finding.level]
-        say(f"{mark} {finding.message}" + (f"\n    {out.dim(finding.hint)}" if finding.hint else ""))
+        say(f"{mark} {visible(finding.message)}" + (f"\n    {out.dim(visible(finding.hint))}" if finding.hint else ""))
         worst = max(worst, {"ok": 0, "warn": 0, "bad": 1}[finding.level])
     return worst
 
@@ -632,7 +737,8 @@ def cmd_gui(ctx: Ctx, args: argparse.Namespace) -> int:
         from onigiri.gui.app import run
     except (ImportError, ValueError) as error:
         raise OnigiriError(f"the window needs GTK 4 and libadwaita: {error}",
-                           "On Arch: sudo pacman -S python-gobject gtk4 libadwaita. The command line works without them.") from None
+                           "On Arch: sudo pacman -S python-gobject gtk4 libadwaita. "
+                           "The command line works without them.") from None
     return run(ctx, getattr(args, "page", None))
 
 
@@ -649,14 +755,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"onigiri {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="command")
 
-    def add(name: str, run: Callable[[Ctx, argparse.Namespace], int], help: str, parent: Any = commands) -> argparse.ArgumentParser:
-        sub = parent.add_parser(name, help=help, description=help)
+    def add(name: str, run: Callable[[Ctx, argparse.Namespace], int], help: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=help, description=help)
         sub.set_defaults(run=run)
         return sub
 
-    def group(name: str, run: Callable[[Ctx, argparse.Namespace], int], help: str) -> Any:
+    def group(name: str, run: Callable[[Ctx, argparse.Namespace], int], help: str, **alone: Any) -> Any:
+        """alone: what is meant if no action is named."""
         sub = add(name, run, help)
-        return sub.add_subparsers(dest="action", metavar="action", required=True)
+        actions = sub.add_subparsers(dest="action", metavar="action")
+        sub.set_defaults(**alone)
+        return actions
 
     def apply_flags(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--only", metavar="A,B", help="only these targets (see `onigiri targets`)")
@@ -666,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = add("gui", cmd_gui, "open the editor window")
     sub.add_argument("--page", help="open at this page, e.g. colors, keys, boot, backups")
-    add("status", cmd_status, "what is in use, and whether anything drifted")
+    add("status", cmd_status, "what is in use, and whether all of it is in place")
     add("list", cmd_list, "all themes").add_argument("--json", action="store_true")
     sub = add("show", cmd_show, "the settings of a theme")
     sub.add_argument("theme", nargs="?")
@@ -675,7 +784,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = add("apply", cmd_apply, "use a theme")
     sub.add_argument("theme", nargs="?", help="default: the current one")
     apply_flags(sub)
-    add("undo", cmd_undo, "take back the last change").add_argument("--force", action="store_true", help="even if files were edited since")
+    sub = add("undo", cmd_undo, "take back the last change")
+    sub.add_argument("--force", action="store_true", help="even if files were edited since")
     sub = add("new", cmd_new, "make a theme from another one or from a picture")
     sub.add_argument("name")
     sub.add_argument("--from", dest="base", metavar="THEME")
@@ -704,8 +814,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--allow-commands", action="store_true", help="keep hotkeys that start programs")
     add("targets", cmd_targets, "all apps Onigiri knows, and which are here").add_argument("--json", action="store_true")
 
-    keys = group("keys", cmd_keys, "hotkeys")
-    sub = keys.add_parser("list", help="all hotkeys; * marks yours")
+    keys = group("keys", cmd_keys, "hotkeys", action="list", filter=None, json=False, theme=None)
+    sub = keys.add_parser("list", help="all hotkeys; * marks yours, t those of the theme")
     sub.add_argument("filter", nargs="?")
     sub.add_argument("--json", action="store_true")
     sub.add_argument("--theme")
@@ -718,16 +828,16 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("combo")
         sub.set_defaults(theme=None)
 
-    backup = group("backup", cmd_backup, "save and restore your configs")
+    backup = group("backup", cmd_backup, "save and restore your configs", action="list", json=False)
     sub = backup.add_parser("create", help="back up all configs now")
     sub.add_argument("note", nargs="*")
     sub.add_argument("--only", metavar="A,B")
     sub.add_argument("--boot", action="store_true", help="also the boot menu settings (asks for your password)")
     backup.add_parser("list", help="newest first").add_argument("--json", action="store_true")
-    for name, help in (("show", "what is in a backup"), ("diff", "what restoring would change"), ("restore", "go back to a backup"),
-                       ("delete", "delete a backup"), ("export", "save a backup as one file")):
+    for name, help in (("show", "what is in a backup"), ("diff", "what restoring would change"),
+                       ("restore", "go back to a backup"), ("delete", "delete a backup"), ("export", "save a backup as one file")):
         sub = backup.add_parser(name, help=help)
-        sub.add_argument("id", help="or `latest`")
+        sub.add_argument("id", help="or `latest`: the newest one that you made yourself")
         if name in ("diff", "restore"):
             sub.add_argument("--only", metavar="A,B")
         if name in ("restore", "delete"):
@@ -737,7 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_parser("import", help="add an exported backup").add_argument("file")
     backup.add_parser("prune", help="delete old automatic backups").add_argument("--keep", type=int, default=10)
 
-    boot = group("boot", cmd_boot, "boot menu and splash (needs the helper, asks for your password)")
+    boot = group("boot", cmd_boot, "boot menu and splash (needs the helper, asks for your password)", action="status", full=False)
     boot.add_parser("status", help="what is supported here").add_argument("--full", action="store_true")
     for name, help in (("preview", "draw it, no password needed"), ("check", "all checks, no changes"), ("install", "use it")):
         sub = boot.add_parser(name, help=help)
@@ -746,7 +856,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "preview":
             sub.add_argument("--vm", action="store_true", help="start the real boot menu in a virtual machine")
         if name == "install":
-            sub.add_argument("--all-kernels", action="store_true", help="the splash for the other kernels too, after a good start")
+            sub.add_argument("--all-kernels", action="store_true",
+                             help="the splash for the other kernels too, after a good start")
             sub.add_argument("-y", "--yes", action="store_true")
     sub = boot.add_parser("undo", help="the look from before Onigiri")
     sub.add_argument("--part", choices=("menu", "splash", "both"), default="both")
@@ -765,6 +876,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # a check mark must not end an apply half way where the language is set to "C"
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
@@ -776,11 +890,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return args.run(Ctx.from_env(), args)
     except OnigiriError as error:
-        note(out.bad("✗ ") + error.message + (f"\n  {error.hint}" if error.hint else ""))
+        note(out.bad("✗ ") + visible(error.message) + (f"\n  {visible(error.hint)}" if error.hint else ""))
         return 1
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         note("")
         return 130
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 141
+    except OSError as error:  # a full disk, a folder without write permission
+        note(out.bad("✗ ") + visible(f"{error.strerror or error}{f': {error.filename}' if error.filename else ''}"))
+        return 1

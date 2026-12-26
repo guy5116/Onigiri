@@ -111,6 +111,36 @@ def test_dunst_without_a_dunstrc_gets_one(ctx, theme):
     assert (ctx.config / "dunst/dunstrc").read_text().count(">>> onigiri") == 1
 
 
+def test_dunst_keeps_the_packaged_settings(ctx, theme, system, monkeypatch):
+    """A dunstrc of your own replaces the packaged one, which would change the font, the place and the actions."""
+    monkeypatch.delenv("XDG_CONFIG_DIRS", raising=False)
+    put(system / "dunst/dunstrc", "[global]\n    font = Old 8\n")
+    packaged = put(system / "xdg/dunst/dunstrc", '[global]\n    font = Monospace 8\n    offset = (10, 50)\n')
+    own = ctx.config / "dunst/dunstrc"
+    for _ in range(2):
+        apply("dunst", theme, ctx)
+        text = own.read_text()
+        assert packaged.read_text() in text and text.count("[global]") == 1 and "Old 8" not in text
+    stage = Stage(ctx)
+    TARGETS["dunst"].eject(stage)
+    assert not stage.exists(own)
+
+
+def test_dunst_copy_belongs_to_the_person(ctx, theme, system, monkeypatch):
+    """People change what they find in their dunstrc. No later theme may take that back, nor may eject."""
+    monkeypatch.delenv("XDG_CONFIG_DIRS", raising=False)
+    packaged = put(system / "xdg/dunst/dunstrc", "[global]\n    origin = top-right\n    offset = (10, 50)\n")
+    own = ctx.config / "dunst/dunstrc"
+    put(own, "# >>> onigiri start (managed)\n# only a comment\n# <<< onigiri start\n")  # as an earlier version left it
+    apply("dunst", theme, ctx)
+    put(own, own.read_text().replace("top-right", "bottom-left"))
+    packaged.write_text("[global]\n    origin = center\n")
+    assert [change.path.name for change in apply("dunst", theme, ctx).file_changes()] == []
+    stage = Stage(ctx)
+    TARGETS["dunst"].eject(stage)
+    assert stage.read(own) == "[global]\n    origin = bottom-left\n    offset = (10, 50)\n"
+
+
 def test_dunst_colours_are_quoted(ctx, theme):
     apply("dunst", theme, ctx)
     for line in (ctx.config / "dunst/dunstrc.d/90-onigiri.conf").read_text().splitlines()[1:]:

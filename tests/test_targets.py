@@ -89,7 +89,7 @@ def test_render(case, ctx, home, theme, which):
     for change in stage.file_changes():
         assert change.path.is_relative_to(home), "writes only in the home folder"
         assert any(change.path == p or change.path.is_relative_to(p) for p in sources.paths), f"{change.path} is not in sources()"
-        assert backups.may_write(change.path, sources.paths), f"{change.path} could not be restored (backup.EXCLUDE)"
+        assert backups.may_write(change.path, sources.paths), f"{change.path} could not be restored (see backup.py)"
         if change.after:
             change.after.decode("utf-8")
     for setting in stage.setting_changes():
@@ -131,12 +131,7 @@ def test_eject_removes_every_trace(case, ctx, home, theme):
     assert not [name for name in after if "onigiri" in name.lower()]
     assert not [name for name, data in after.items() if b"onigiri" in data.lower()]
     for name, data in before.items():
-        assert after[name].rstrip(b"\n") == data.rstrip(b"\n") or target.id in EDITS_IN_PLACE, name
-
-
-# Apps without includes, where single values are changed in place. Eject leaves the last values there; undo and backups
-# bring back the original. Keep this list short, and say why.
-EDITS_IN_PLACE: dict[str, str] = {}
+        assert after[name] == data, name
 
 
 def test_missing_programs_are_reported(ctx, monkeypatch):

@@ -15,6 +15,7 @@ from pathlib import Path
 from onigiri.errors import ConflictError, OnigiriError
 
 MAX_CONFIG = 32 * 1024 * 1024  # nothing we edit is anywhere near this
+TEMPORARY = (".onigiri-", ".tmp")  # how the names of half-written files start and end
 
 
 def digest(data: bytes) -> str:
@@ -49,6 +50,33 @@ def real_target(path: Path) -> Path:
     return real
 
 
+def locked(path: Path, *, remove: bool = False) -> str:
+    """Why this file cannot be written (or removed), or "". Better known before anything was changed."""
+    try:
+        real = path if remove else real_target(path)
+        if real.exists() and not real.is_symlink():  # to remove a link, it does not matter where it leads
+            info = real.stat()
+            if info.st_uid != os.geteuid():
+                return "it belongs to another user"
+            if info.st_mode & stat.S_IWUSR and not os.access(real, os.W_OK):  # chattr +i, or mounted read-only
+                return "it is protected against changes"
+        folder = next(p for p in real.parents if p.exists())
+        return "" if os.access(folder, os.W_OK | os.X_OK) else "its folder is write-protected"
+    except (OSError, OnigiriError) as error:
+        return str(error)
+
+
+def _take_over(old: Path, info: os.stat_result, fd: int) -> None:
+    """Group, access lists and other attributes of the file that is about to be replaced, as far as we may."""
+    with contextlib.suppress(OSError):
+        if info.st_gid != os.fstat(fd).st_gid:
+            os.fchown(fd, -1, info.st_gid)
+    with contextlib.suppress(OSError):
+        for name in os.listxattr(old):
+            with contextlib.suppress(OSError):
+                os.setxattr(fd, name, os.getxattr(old, name))
+
+
 def _fsync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -62,6 +90,7 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
     real = real_target(path)
     parent = real.parent
     parent.mkdir(parents=True, exist_ok=True)
+    info = None
     try:
         info = real.stat()
         if not stat.S_ISREG(info.st_mode):
@@ -72,11 +101,13 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
             mode = stat.S_IMODE(info.st_mode)
     except FileNotFoundError:
         pass
-    fd, name = tempfile.mkstemp(prefix=".onigiri-", suffix=".tmp", dir=parent)
+    fd, name = tempfile.mkstemp(prefix=TEMPORARY[0], suffix=TEMPORARY[1], dir=parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
+            if info:
+                _take_over(real, info, handle.fileno())
             os.fchmod(handle.fileno(), mode if mode is not None else 0o644)
             os.fsync(handle.fileno())
         os.replace(name, real)
@@ -85,6 +116,13 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
             os.unlink(name)
         raise
     _fsync_dir(parent)
+
+
+def sweep(folder: Path) -> None:
+    """Remove what a killed Onigiri left half written. The caller holds the lock, so nobody is writing here."""
+    for path in folder.glob("*".join(TEMPORARY)):
+        with contextlib.suppress(OSError):
+            path.unlink()
 
 
 def remove(path: Path) -> None:
@@ -104,8 +142,11 @@ def private_dir(path: Path) -> Path:
 @contextlib.contextmanager
 def lock(path: Path, wait: float = 10) -> Iterator[None]:
     """One Onigiri at a time (the GUI and a terminal, say). The lock vanishes with the process, so it cannot go stale."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise OnigiriError(f"cannot write {path}: {error.strerror}") from error
     try:
         deadline = time.monotonic() + wait
         while True:

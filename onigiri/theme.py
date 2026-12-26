@@ -7,19 +7,20 @@ bundled theme simply creates your own copy, and `onigiri reset` goes back.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import tomllib
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from onigiri import fsio, schema
-from onigiri.color import is_dark
+from onigiri import fsio, schema, tomltext
+from onigiri import color as c
 from onigiri.ctx import Ctx
-from onigiri.errors import ThemeError
+from onigiri.errors import OnigiriError, ThemeError
 
 SCHEMA_VERSION = 1
 REQUIRED = ("colors.background", "colors.text", "colors.accent")
@@ -27,6 +28,17 @@ MAX_THEME = 256 * 1024
 BUILTIN_DIR = Path(__file__).parent / "data" / "themes"
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _META = {"schema", "name", "author", "description", "skip"}
+
+
+# Text, what it stands on, and the contrast from which it can be read
+READ_ON = (
+    *((f"colors.{role}", "colors.background", 4.5) for role in ("text", "subtext")),
+    *((f"colors.{role}", "colors.background", 4) for role in ("secondary", "success", "warning", "error", "info")),
+    ("colors.muted", "colors.background", 3), ("colors.text", "colors.surface", 4.5), ("colors.text", "colors.overlay", 4.5),
+    ("colors.accent_text", "colors.accent", 4.5), ("terminal.foreground", "terminal.background", 4.5),
+    ("terminal.cursor_text", "terminal.cursor", 3), ("terminal.selection_fg", "terminal.selection_bg", 4.5),
+    *((f"terminal.color{i}", "terminal.background", 3 if i == 8 else 4) for i in range(1, 16)),
+)
 
 
 def slugify(name: str) -> str:
@@ -71,7 +83,7 @@ class Theme:
 
     @property
     def mode(self) -> str:
-        return "dark" if is_dark(self.get("colors.background")) else "light"
+        return "dark" if c.is_dark(self.get("colors.background")) else "light"
 
     @property
     def dark(self) -> bool:
@@ -81,6 +93,12 @@ class Theme:
     def ansi(self) -> list[str]:
         """The 16 terminal colours."""
         return [self.get(f"terminal.color{i}") for i in range(16)]
+
+    @property
+    def look(self) -> str:
+        """A fingerprint of what `apply` brings to the desktop, to tell a theme that was edited since from the one in use."""
+        said = {key: value for key, value in self.values.items() if not key.startswith("boot.")}
+        return fsio.digest(json.dumps([said, sorted(self.skip)], sort_keys=True).encode())
 
     def path(self, key: str) -> Path | None:
         """A picture the theme names, as an absolute path. It may not exist; whoever uses it complains about that."""
@@ -93,8 +111,29 @@ class Theme:
     def wallpaper(self) -> Path | None:
         return self.path("wallpaper.path")
 
+    def readable(self, key: str, *grounds: str, ratio: float = 4.5) -> str:
+        """A colour of the theme for text on these grounds, the most important first: made a little lighter or darker if it
+        has to be. What somebody chose to be fainter than that on the background stays as faint as they made it."""
+        if key in self.values and key not in REQUIRED:
+            ratio = min(ratio, c.contrast(self[key], self["colors.background"]))
+        return c.fit(self[key], *grounds, ratio=ratio)
+
+    def ink(self, fill: str) -> str:
+        """Text for a filled area, in the theme's own dark or light if one of them can be read there."""
+        if fill == self["colors.accent"]:
+            return self["colors.accent_text"]
+        return c.text_on(fill, c.readable_on(fill, self["colors.background"], self["colors.text"]))
+
+    def hard_to_read(self) -> list[tuple[str, str]]:
+        """Pairs such as ("colors.accent_text", "colors.accent"): text, and what it stands on."""
+        return [(text, ground) for text, ground, least in READ_ON if c.contrast(self[text], self[ground]) < least]
+
     def with_values(self, changes: dict[str, Any]) -> Theme:
-        """A changed copy. A value of None removes the setting."""
+        """A changed copy. A value of None removes the setting.
+
+        Colours that were chosen for the old value and cannot be read any more go too, so that the derived ones take their
+        place: white text on a dark accent is of no use once the accent is light.
+        """
         values = dict(self.values)
         for key, value in changes.items():
             if value is None:
@@ -103,13 +142,34 @@ class Theme:
                 values.pop(key, None)
             else:
                 values[key] = schema.field(key).check(value)
-        return replace(self, values=values, _cache={})
+        changed = replace(self, values=values, _cache={})
+        if not any(schema.field(key).kind == "color" for key in changes):
+            return changed
+        stale, stays = set(), {*changes, *REQUIRED, "terminal.background", "terminal.cursor", "terminal.selection_bg"}
+        for pair in set(changed.hard_to_read()) - set(self.hard_to_read()):  # the text goes, or else the panel below it
+            stale |= {next((key for key in pair if key in values and key not in stays), None)}
+        for key, neighbour in (("colors.overlay", "colors.border"), ("terminal.color7", "terminal.color0")):
+            if key in stale and neighbour not in changes:  # not for text, but it was chosen to go with the others
+                stale.add(neighbour)
+        return replace(changed, values={key: value for key, value in values.items() if key not in stale}, _cache={})
+
+    def repainted(self, colors: dict[str, Any]) -> Theme:
+        """The same shapes, fonts and hotkeys in other colours. None that was picked to go with the old ones stays."""
+        old = {key: None for key in self.values if schema.field(key).kind == "color" and key not in REQUIRED}
+        return replace(self.with_values({**old, **colors}), description="")
+
+
+def given_up(before: Theme, after: Theme, asked: Iterable[str]) -> list[str]:
+    """The colours that `with_values` took out by itself, in words: whoever picked them wants to know."""
+    return [schema.field(key).label for key in before.values if key not in after.values and key not in asked]
 
 
 def parse(text: str, slug: str, *, folder: Path | None = None, builtin: bool = False) -> Theme:
+    if len(text) > MAX_THEME:
+        raise ThemeError(f"theme {slug} is larger than {MAX_THEME >> 10} kB, which is far more than a theme needs")
     try:
         raw = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
+    except ValueError as error:  # also for a number of 5000 digits, which is valid TOML
         raise ThemeError(f"theme {slug}: {error}", "Fix it with `onigiri edit`.") from None
     except RecursionError:
         raise ThemeError(f"theme {slug}: nested far too deeply") from None
@@ -138,7 +198,7 @@ def parse(text: str, slug: str, *, folder: Path | None = None, builtin: bool = F
             warnings.append(f"ignored unknown setting {section!r}")
             continue
         if section == "keys":  # a plain table of binds reads better than keys.binds = {...}
-            table = {"binds": table}
+            table = {"binds": table} if table else {}
         for name, value in table.items():
             key = f"{section}.{name}"
             if key not in known:
@@ -155,43 +215,15 @@ def parse(text: str, slug: str, *, folder: Path | None = None, builtin: bool = F
                  tuple(warnings))
 
 
-def _toml_string(text: str) -> str:
-    out = []
-    for ch in text:
-        if ch in '"\\':
-            out.append("\\" + ch)
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
-            out.append(f"\\u{ord(ch):04x}")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
-
-
-def _toml_value(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, str):
-        return _toml_string(value)
-    if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
-    raise TypeError(f"cannot write {type(value).__name__} to a theme")
-
-
 def dump(theme: Theme) -> str:
     """The theme as TOML, always in the same order, so that git diffs stay small."""
-    lines = [f"schema = {SCHEMA_VERSION}", f"name = {_toml_string(theme.name)}"]
+    lines = [f"schema = {SCHEMA_VERSION}", f"name = {tomltext.value(theme.name)}"]
     if theme.author:
-        lines.append(f"author = {_toml_string(theme.author)}")
+        lines.append(f"author = {tomltext.value(theme.author)}")
     if theme.description:
-        lines.append(f"description = {_toml_string(theme.description)}")
+        lines.append(f"description = {tomltext.value(theme.description)}")
     if theme.skip:
-        lines.append(f"skip = {_toml_value(theme.skip)}")
+        lines.append(f"skip = {tomltext.value(theme.skip)}")
     for section, specs in schema.by_section().items():
         present = [s for s in specs if s.key in theme.values]
         if not present:
@@ -200,10 +232,38 @@ def dump(theme: Theme) -> str:
         for spec in present:
             value = theme.values[spec.key]
             if spec.kind == "map":  # only keys.binds
-                lines += [f"{_toml_string(k)} = {_toml_string(v)}" for k, v in value.items()]
+                lines += [f"{tomltext.value(k)} = {tomltext.value(v)}" for k, v in value.items()]
             else:
-                lines.append(f"{spec.name} = {_toml_value(value)}")
+                lines.append(f"{spec.name} = {tomltext.value(value)}")
     return "\n".join(lines) + "\n"
+
+
+def _said(theme: Theme) -> dict[tuple[str, ...], Any]:
+    """Everything the theme's file says, under the names it has there."""
+    said = {(key,): getattr(theme, key) for key in ("name", "author", "description", "skip") if getattr(theme, key)}
+    said |= {tuple(key.split(".")): value for key, value in theme.values.items() if key != "keys.binds"}
+    return said | {("keys", combo): action for combo, action in theme.values.get("keys.binds", {}).items()}
+
+
+def dump_into(text: str, theme: Theme) -> str:
+    """The theme, written into the text of its file. Only what is different changes there, so that comments, the order of
+    lines and settings of a newer Onigiri stay. ValueError or ThemeError if that is not possible."""
+    old = parse(text, theme.slug)
+    if text == dump(old):
+        return dump(theme)
+    before, after = _said(old), _said(theme)
+    return tomltext.edit(text, {key: after.get(key) for key in before | after if after.get(key) != before.get(key)})
+
+
+def _may_come_along(source: Path, folder: Path) -> bool:
+    """Whatever lies in the theme's folder, but from elsewhere (../, links) only pictures: a theme that somebody gave you
+    must not collect private files into a folder that you may give away again."""
+    from onigiri.targets.wallpaper import HEAD, picture_kind
+
+    if source.resolve().is_relative_to(folder.resolve()):
+        return True
+    with source.open("rb") as handle:
+        return picture_kind(handle.read(HEAD)) is not None
 
 
 class Library:
@@ -233,7 +293,10 @@ class Library:
         if not path.is_file():
             path = BUILTIN_DIR / f"{slug}.toml"
             builtin = True
-        data = fsio.read_bytes(path, MAX_THEME)
+        try:
+            data = fsio.read_bytes(path)
+        except OnigiriError as error:
+            raise ThemeError(f"theme {slug}: {error.message}", error.hint) from None
         if data is None:
             import difflib
 
@@ -258,7 +321,12 @@ class Library:
         path = self._user_file(theme.slug)
         if theme.folder != path.parent:
             theme = replace(theme, values={**theme.values, **self._bring_pictures(theme, path.parent)}, _cache={})
-        text = dump(theme)
+        text, old = dump(theme), fsio.read_bytes(path)
+        if old is not None:
+            try:
+                text = dump_into(old.decode(), theme)
+            except (ValueError, ThemeError):  # damaged, or written in an unusual way
+                fsio.atomic_write(path.with_name("theme.toml.bak"), old)
         saved = parse(text, theme.slug, folder=path.parent)  # never store something we could not load again
         fsio.atomic_write(path, text.encode())
         return saved
@@ -271,7 +339,7 @@ class Library:
             if schema.field(key).kind != "path" or Path(value).expanduser().is_absolute():
                 continue
             source = theme.path(key)
-            if not source or not source.is_file():
+            if not source or not source.is_file() or not _may_come_along(source, theme.folder or BUILTIN_DIR):
                 continue
             name = source.name
             if name in moved.values() and theme.path(next(k for k, v in moved.items() if v == name)) != source:

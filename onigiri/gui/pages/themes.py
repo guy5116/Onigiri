@@ -29,6 +29,7 @@ class Card(Gtk.FlowBoxChild):
         super().__init__()
         self.add_css_class("theme")
         self.page, self.theme = page, theme
+        self._shown: Any = None
         self.preview = Preview(card=True)
         self.loader = PictureLoader(page.window.ctx, page.window.jobs, self.preview, f"card {theme.slug}", 480)
         self._name = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, use_markup=False)
@@ -37,7 +38,7 @@ class Card(Gtk.FlowBoxChild):
         self._badge.set_valign(Gtk.Align.CENTER)
         more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=page.menu(theme), valign=Gtk.Align.CENTER,
                               tooltip_text=f"More for {dialogs.clean(theme.name, 60)}")
-        more.update_property([Gtk.AccessibleProperty.LABEL], [f"More for {dialogs.clean(theme.name, 60)}"])
+        dialogs.spoken(more, f"More for {dialogs.clean(theme.name, 60)}")
         more.add_css_class("flat")
         line = Gtk.Box(spacing=4, margin_start=6)
         for widget in (self._name, self._badge, more):
@@ -54,9 +55,13 @@ class Card(Gtk.FlowBoxChild):
     def show_theme(self, theme: Theme) -> None:
         """For the theme that is open this is the edited one; self.theme stays the saved one."""
         window = self.page.window
+        used, opened = theme.slug == window.current, theme.slug == window.editor.theme.slug
+        if (theme, used, opened) == self._shown:  # painting all cards takes a moment, and this runs whenever something changes
+            return
+        self._shown = theme, used, opened
         self.preview.show(theme)
         self.loader.update(theme, {})
-        name, used, opened = dialogs.clean(theme.name, 60), theme.slug == window.current, theme.slug == window.editor.theme.slug
+        name = dialogs.clean(theme.name, 60)
         self._name.set_label(name)
         self._badge.set_visible(used)
         (self._box.add_css_class if opened else self._box.remove_css_class)("open")
@@ -66,7 +71,7 @@ class Card(Gtk.FlowBoxChild):
 
 class PAGE(Page):
     title = "Themes"
-    intro = "Click one to try it on in the preview. Your desktop only changes when you apply it."
+    intro = "Click one to try it on in the preview. Your desktop only changes when you apply it, and a backup is made first."
 
     def build(self) -> Gtk.Widget:
         self.cards: dict[str, Card] = {}
@@ -121,7 +126,8 @@ class PAGE(Page):
             self._place.remove(child)
         self.cards = {}
         good = [theme for theme in themes if isinstance(theme, Theme)]
-        good.sort(key=lambda theme: theme.slug != self.window.current)  # the one in use comes first
+        first = self.window.current or self.editor.theme.slug  # the one in use; before there is one, the one that is open
+        good.sort(key=lambda theme: theme.slug != first)
         for title, some in (("Yours", [t for t in good if not t.builtin]), ("Included", [t for t in good if t.builtin])):
             if some:
                 self._place.append(self._gallery(title, some))
@@ -211,8 +217,8 @@ class PAGE(Page):
 
     def export(self, slug: str) -> None:
         def store(path: Path) -> None:
-            self.window.jobs.change("Exporting the theme", lambda: share.export_theme(self.window.ctx, slug, path),
-                                    lambda made: self.window.toast(f"Exported to {self.window.ctx.tilde(made)}."))
+            self.window.change("Exporting the theme", lambda: share.export_theme(self.window.ctx, slug, path),
+                               lambda made: self.window.toast(f"Exported to {self.window.ctx.tilde(made)}."))
 
         def begin() -> None:
             dialogs.choose_target(self.window, "Export theme", f"{slug}{share.SUFFIX}", store)
@@ -266,8 +272,9 @@ class Sheet(Adw.Dialog):
     __gtype_name__ = "OnigiriSheet"
 
     def __init__(self, page: PAGE, title: str, words: str, name: str):
-        super().__init__(title=title, content_width=480, content_height=640)
+        super().__init__(title=title, content_width=480, content_height=720)
         self.page, self.window = page, page.window
+        dialogs.let_go(self, page.window.jobs, "palette")
         self.preview = Preview(card=True)
         self.entry = Adw.EntryRow(title="Name", text=name, max_length=60)
         self.entry.connect("changed", lambda _: self.check())
@@ -298,10 +305,13 @@ class Sheet(Adw.Dialog):
     def create(self) -> None:
         """The name may be taken: then the dialog stays open and says so."""
         name, words = self.entry.get_text().strip(), self.get_title()
-        self.button.set_sensitive(False)
+
+        def wait(on: bool) -> None:
+            self.button.set_sensitive(not on)
+            self.set_can_close(not on)
 
         def failed(error: BaseException) -> None:
-            self.button.set_sensitive(True)
+            wait(False)
             if isinstance(error, OnigiriError):
                 self.wrong.set_label(dialogs.sentence(f"{error.message}. {error.hint.replace(' with --name', '')}"))
                 self.wrong.set_visible(True)
@@ -310,11 +320,11 @@ class Sheet(Adw.Dialog):
                 self.window.show_error(error)
 
         def done(theme: Theme) -> None:
+            wait(False)
             self.close()
             self.page.made(theme, f"{theme.name} is open now. Look at it, then apply it.")
 
-        if not self.window.jobs.change(words, lambda: self.make(name), done, failed):
-            self.button.set_sensitive(True)
+        wait(self.window.change(words, lambda: self.make(name), done, failed))
 
 
 class FromPicture(Sheet):
@@ -368,11 +378,7 @@ class FromPicture(Sheet):
 
     def make(self, name: str) -> Theme:
         assert self.theme
-        theme = self.theme
-        if self._keep.get_active():
-            kept = {k: v for k, v in self.window.editor.theme.values.items()
-                    if not k.startswith(("colors.", "terminal.color", "wallpaper.path"))}
-            theme = theme.with_values({**kept, **theme.values})
+        theme = self.window.editor.theme.repainted(self.theme.values) if self._keep.get_active() else self.theme
         return self.window.editor.library.create(name, theme)
 
 

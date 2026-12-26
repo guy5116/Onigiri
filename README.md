@@ -14,7 +14,7 @@ One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited 
 | ✅ | Terminal commands | work in tests |
 | ✅ | Window: themes, colours, hotkeys, boot, backups | built, see the pictures |
 | ✅ | 13 themes, about 40 programs | done |
-| 🔧 | Repairs after the first review: engine, themes, window | in work |
+| ✅ | Repairs after the first review: engine, themes, window | done, about 2400 tests |
 | 🔧 | Boot menu and splash | the faults found in three reviews are repaired and tried in virtual machines, the last two checks are running. **Do not install this part yet** |
 | ⬜ | First try on a real desktop and a real start | not begun |
 
@@ -28,7 +28,7 @@ starts. It backs up everything before the first change, and one word takes the l
 
 ## Install
 
-You need niri and Python 3.11 or newer. On Arch and CachyOS:
+You need niri and Python 3.11 or newer, and for the window libadwaita 1.7 or newer. On Arch and CachyOS:
 
 ```sh
 sudo pacman -S --needed python python-gobject gtk4 libadwaita python-pillow
@@ -57,7 +57,7 @@ onigiri new evening --image ~/Pictures/wall.png    # colours from a picture, alw
 onigiri set accent=#e46767 niri.border_width=3     # change the theme you use
 onigiri settings                                   # everything a theme can say
 onigiri keys set Mod+T 'spawn "kitty"'             # change a hotkey
-onigiri keys                                       # all hotkeys, and where each comes from
+onigiri keys                                       # all hotkeys, your own marked with *
 ```
 
 The window does the same things and shows the result while you edit. Before anything changes, you see what it will be, app by app
@@ -93,8 +93,12 @@ onigiri backup restore latest                  # everything, or only: --only kit
 onigiri backup export latest --to ~/backup.tar.gz
 ```
 
-The first `apply` makes a full backup called "before Onigiri" and keeps it. Every later change is backed up as well. Backups are
-private to you (mode 0600). They leave out files that usually hold secrets, such as keys, tokens and shell history.
+The first `apply` makes a full backup called "before Onigiri" and keeps it. Every later change is backed up as well. `latest` is
+the newest backup you made yourself, or else the one from before Onigiri.
+
+Backups are private to you (mode 0600). Files whose names look like passwords, keys, tokens or shell history are left out, and
+`onigiri backup show latest` says which. A token that you wrote into `.bashrc` or Claude Code's `settings.json` is copied along,
+so look through a backup before you give it to somebody.
 
 ## Why you can trust it with your configs
 
@@ -102,7 +106,8 @@ private to you (mode 0600). They leave out files that usually hold secrets, such
   and others) look at a copy first.
 - **All or nothing.** If one file cannot be written, all of them go back. After a crash or a power cut, `onigiri recover` finishes
   the job.
-- **Undo is exact**, byte for byte, and it will not throw away what you edited since.
+- **Undo is exact**, byte for byte, and it will not throw away what you edited since. If a program does not answer, undo says what
+  is left, and running it again does the rest.
 - **Your files stay yours.** Onigiri writes files of its own and adds one marked include to yours. `onigiri eject` removes all of it.
 - **Themes are data.** A theme from the internet cannot run commands or add lines to your configs. If it has hotkeys that start
   programs, they are shown and left out unless you allow them.

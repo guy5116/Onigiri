@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from gi.repository import Adw, Gtk
 
@@ -12,6 +13,14 @@ from onigiri.gui.pages.base import Page
 
 SIGNS = {"bad": ("dialog-warning-symbolic", "error", "Problem"), "warn": ("dialog-warning-symbolic", "warning", "Worth a look"),
          "ok": ("object-select-symbolic", "success", "Fine")}
+# A command that a finding suggests -> the button that does the same here
+WAYS: dict[str, tuple[str, Callable[[Any], Any]]] = {
+    "onigiri recover": ("Put things back", lambda window: window.recover()),
+    "onigiri undo": ("Go on", lambda window: window.undo_apply()),
+    **dict.fromkeys(("onigiri backup create", "onigiri backup list", "onigiri eject"),
+                    ("Open Backups", lambda window: window.go("backups"))),
+    "onigiri apply": ("Review", lambda window: window.attempt(
+        lambda: window.review(window.editor.library.load(window.current))))}
 
 
 class PAGE(Page):
@@ -59,10 +68,12 @@ class PAGE(Page):
             groups.append(dialogs.group("All is well" if not problems else "Fine", "", *(self._row(finding) for finding in fine)))
         self._show(*groups)
 
-    @staticmethod
-    def _row(finding: Finding) -> Gtk.Widget:
+    def _row(self, finding: Finding) -> Gtk.Widget:
         icon, look, words = SIGNS[finding.level]
-        made = dialogs.row(dialogs.sentence(finding.message), finding.hint)
+        way = next((way for command, way in WAYS.items() if command in finding.hint), None)
+        made = dialogs.row(dialogs.sentence(finding.message), "" if way else finding.hint)
+        if way:
+            made.add_suffix(dialogs.button(way[0], "", "", lambda: way[1](self.window)))
         made.set_title_lines(0)
         made.set_subtitle_selectable(True)
         image = Gtk.Image(icon_name=icon, valign=Gtk.Align.CENTER, tooltip_text=words)

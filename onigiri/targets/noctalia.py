@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from onigiri import color as c
+from onigiri import fsio
 from onigiri.ctx import Ctx
-from onigiri.errors import ThemeError
+from onigiri.errors import OnigiriError, ThemeError
 from onigiri.schema import Field
 from onigiri.stage import FileChange, SettingChange, Stage
 from onigiri.targets import wallpaper
@@ -57,13 +58,32 @@ MAX_TOAST_BORDER = 6
 FILL = {"crop": "crop", "fit": "fit", "stretch": "stretch", "center": "center", "tile": "repeat"}
 
 
+# ---- Noctalia's own templates for other apps
+def templates_on(ctx: Ctx) -> set[str]:
+    """The apps that Noctalia colours itself. After every change of its palette it picks its own theme for them again, so
+    a theme of ours would not last."""
+    settings: dict[str, Any] = {}
+    for path in (*sorted((ctx.config / "noctalia").glob("*.toml")), ctx.state / "noctalia/settings.toml"):  # the last one counts
+        try:
+            settings |= tomllib.loads((fsio.read_bytes(path) or b"").decode())["theme"]["templates"]
+        except (OnigiriError, ValueError, KeyError, TypeError):
+            continue
+    on: set[str] = set()
+    for kind in ("builtin", "community"):
+        ids = settings.get(f"{kind}_ids")
+        if isinstance(ids, list) and settings.get(f"enable_{kind}_templates", True):
+            on |= set(filter(None, map(str, ids)))
+    return on
+
+
+def does_itself(ctx: Ctx, template: str, name: str) -> str | None:
+    """Why the app `name` is better left to Noctalia, which uses the same colours."""
+    if template not in templates_on(ctx) or not ctx.has("noctalia"):
+        return None
+    return f"Noctalia colours {name} itself; to leave that to Onigiri, turn it off among its templates"
+
+
 # ---- colours
-def _on(theme: Theme, fill: str) -> str:
-    """Text for a filled area, in the theme's own dark or light if one of them can be read there."""
-    own = c.readable_on(fill, *sorted((theme["colors.background"], theme["colors.text"]), key=c.luminance))
-    return own if c.contrast(own, fill) >= 4.5 else c.readable_on(fill)
-
-
 def counterpart(theme: Theme) -> Theme:
     """The same theme by day, or by night: background and text trade places, the accent keeps its hue."""
     _, chroma, hue = c.oklch(theme["colors.background"])
@@ -79,15 +99,17 @@ def variant(theme: Theme) -> dict[str, Any]:
     """One mode of a palette. Format 1 of the file, because every Noctalia since version 4 reads it."""
     background, surface = theme["colors.background"], theme["colors.surface"]
     hover = c.mix(theme["colors.overlay"], theme["colors.accent"], 0.3)
+    # These fill buttons, but Noctalia also writes with them, on panels and on cards
+    primary, secondary, tertiary, error, text, subtext = (
+        theme.readable(f"colors.{role}", background, surface)
+        for role in ("accent", "secondary", "info", "error", "text", "subtext"))
     roles = {
-        "mPrimary": theme["colors.accent"], "mOnPrimary": theme["colors.accent_text"],
-        "mSecondary": theme["colors.secondary"], "mOnSecondary": _on(theme, theme["colors.secondary"]),
-        "mTertiary": theme["colors.info"], "mOnTertiary": _on(theme, theme["colors.info"]),
-        "mError": theme["colors.error"], "mOnError": _on(theme, theme["colors.error"]),
-        "mSurface": background, "mOnSurface": theme["colors.text"],
-        "mSurfaceVariant": surface, "mOnSurfaceVariant": c.ensure_contrast(theme["colors.subtext"], surface, 4.5),
+        "mPrimary": primary, "mOnPrimary": theme.ink(primary), "mSecondary": secondary, "mOnSecondary": theme.ink(secondary),
+        "mTertiary": tertiary, "mOnTertiary": theme.ink(tertiary), "mError": error, "mOnError": theme.ink(error),
+        "mSurface": background, "mOnSurface": text,
+        "mSurfaceVariant": surface, "mOnSurfaceVariant": subtext,
         "mOutline": theme["colors.border"], "mShadow": "#000000",
-        "mHover": hover, "mOnHover": _on(theme, hover),
+        "mHover": hover, "mOnHover": theme.ink(hover),
     }
     ansi = theme.ansi
     return {**roles, "terminal": {
@@ -129,7 +151,7 @@ class Noctalia(Target):
               choices=("top", "bottom", "left", "right")),
         Field("bar.thickness", "int", "Thickness", min=16, max=120, unit="px"),
         Field("bar.opacity", "float", "Opacity", "1 is solid, 0 shows only the icons and text.", min=0, max=1),
-        Field("bar.radius", "int", "Corner radius", min=0, max=60, unit="px"),
+        Field("bar.radius", "int", "Round corners", min=0, max=60, unit="px"),
         Field("bar.margin", "int", "Distance from the edge", "Above 0 the bar floats.", min=0, max=100, unit="px"),
         Field("bar.inset", "int", "Space at both ends", "0 makes the bar as long as the screen.", min=0, max=1500, unit="px"),
         Field("bar.border_width", "float", "Border", "In the theme's border colour. 0 for none.", min=0, max=6, unit="px"),
@@ -155,8 +177,9 @@ class Noctalia(Target):
         provider = ctx.providers["noctalia"]
         names = _meaning(provider.get(["config:bar.order"])["config:bar.order"])
         names = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
-        self._known_bars[ctx.config] = names or ["default"]
-        return self._known_bars[ctx.config]
+        if names:  # else Noctalia may not have answered
+            self._known_bars[ctx.config] = names
+        return names or ["default"]
 
     def detect(self, ctx: Ctx) -> str | None:
         if not ctx.has("noctalia"):

@@ -36,6 +36,9 @@ Rules that hold everywhere:
 
 - **A setting that is missing is left alone.** Onigiri does not touch the font of your terminal unless the theme names one.
 - **Colours that are missing are derived** from the ones above them, and kept readable on their background.
+- **Colours that you set are used as you wrote them.** Where an app puts one on another surface, it may be a little lighter or
+  darker there. If you change the accent or a background with `onigiri set` or in the window, and text that you chose for the
+  old one can no longer be read, that text colour is derived again.
 - Values are checked. A theme cannot put arbitrary lines into a config file.
 - `skip = ["btop", "neovim"]` at the top of the file keeps a theme away from these apps (`onigiri targets` lists the names).
 

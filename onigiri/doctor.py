@@ -23,6 +23,11 @@ class Finding:
 def _engine(ctx: Ctx, engine: Engine) -> Iterator[Finding]:
     if engine.interrupted():
         yield Finding("bad", "The last change was cut off half way.", "Run: onigiri recover")
+    if engine.damaged():
+        yield Finding("bad", "Onigiri's own notes (state.json) are damaged, so undo is not possible.",
+                      "Your backups are not affected: onigiri backup list")
+    for text in engine.unfinished():
+        yield Finding("warn", f"Not finished: undo of “{text}.", "Run: onigiri undo")
     damaged = engine.backups.damaged()
     for text in damaged:
         yield Finding("bad", f"Damaged backup {text}", "Delete it with: onigiri backup delete <id>")
@@ -49,9 +54,12 @@ def _themes(ctx: Ctx, engine: Engine) -> Iterator[Finding]:
     yield Finding("ok", f"{good} themes load fine.")
     slug = engine.state()["theme"]
     if not slug:
+        if engine.traces():
+            yield Finding("warn", "Something of an earlier theme is left in your configs.", "Take it out with: onigiri eject")
         return
     try:
-        plan = engine.plan(library.load(slug))
+        theme = library.load(slug)
+        plan = engine.plan(theme)
     except OnigiriError as error:
         yield Finding("bad", f"The theme in use cannot be loaded: {error.message}", error.hint)
         return
@@ -60,11 +68,11 @@ def _themes(ctx: Ctx, engine: Engine) -> Iterator[Finding]:
     for text in plan.notes:
         yield Finding("warn", text)
     if plan.empty:
-        yield Finding("ok", f"{slug} is fully in place.")
-    else:
+        yield Finding("ok", f"{theme.name} is fully in place.")
+    elif not engine.unfinished():  # else that is the reason, and has been said
         places = [ctx.tilde(f.path) for f in plan.files] + [s.key for s in plan.settings]
         more = f" and {len(places) - 4} more" if len(places) > 4 else ""
-        yield Finding("warn", f"Something changed since {slug} was applied: {', '.join(places[:4])}{more}",
+        yield Finding("warn", f"Something changed since {theme.name} was applied: {', '.join(places[:4])}{more}",
                       "See: onigiri apply --dry-run. Put it back with: onigiri apply")
 
 

@@ -20,6 +20,7 @@ from onigiri.ctx import Ctx
 from onigiri.errors import TargetError
 from onigiri.schema import Field
 from onigiri.stage import FileChange, SettingChange, Stage
+from onigiri.targets import noctalia
 from onigiri.targets.base import HEADER, Problem, Sources, Target
 from onigiri.theme import Theme
 
@@ -31,17 +32,15 @@ class Look:
         self.theme = theme
         self.background: str = theme["terminal.background"]
         self.dark = c.is_dark(self.background)
-        self.text = self.fit(theme["terminal.foreground"])
-        self.subtext = self.fit(theme["colors.subtext"])
-        self.muted = self.fit(theme["colors.muted"], 3)
-        self.red, self.green, self.yellow, self.blue, self.magenta, self.cyan = (
-            self.fit(theme[f"terminal.color{i}"]) for i in range(1, 7))
-        self.error = self.fit(theme["colors.error"])
-        self.accent = self.fit(theme["colors.accent"])
+        on = lambda key: theme.readable(key, self.background)  # noqa: E731
+        self.text = on("terminal.foreground")
+        self.subtext, self.muted, self.error, self.accent = map(on, ("colors.subtext", "colors.muted", "colors.error",
+                                                                     "colors.accent"))
+        self.red, self.green, self.yellow, self.blue, self.magenta, self.cyan = (on(f"terminal.color{i}") for i in range(1, 7))
         # With a red accent, commands and the prompt would look like errors. The text colour stands out instead.
         self.lead = self.text if _similar(self.accent, self.error) else self.accent
 
-    def fit(self, color: str, ratio: float = 4) -> str:
+    def fit(self, color: str, ratio: float = 4.5) -> str:
         return c.ensure_contrast(color, self.background, ratio)
 
     def ink(self, *backgrounds: str) -> str:
@@ -50,7 +49,7 @@ class Look:
             return min(c.contrast(color, b) for b in backgrounds)
 
         own = max(self.background, self.text, key=worst)
-        return own if worst(own) >= 4.5 else max(own, "#0a0a0a", "#ffffff", key=worst)
+        return own if worst(own) >= 4.5 else max(own, "#000000", "#ffffff", key=worst)
 
 
 def _similar(a: str, b: str) -> bool:
@@ -106,7 +105,7 @@ def repaint(colors: Sequence[str], look: Look, roles: Sequence[str] = ()) -> lis
             place = (lightness - darkest) / (lightest - darkest)
             place = 1 - place if made_for_light else place
             new = c.mix(look.background, look.text, place)
-            return look.fit(new, 4 if place > 0.7 else 3) if place > 0.45 else new
+            return look.fit(new, 4.5 if place > 0.7 else 3) if place > 0.45 else new
         if role:
             return getattr(look, role)
         main_lightness, main_chroma, main_hue = c.oklch(main)
@@ -187,7 +186,7 @@ def _fzf_colors(look: Look) -> str:
     """One --color option. It starts with a base scheme, which drops all colours set before it."""
     raised = c.mix(look.background, look.text, 0.12)
     line = look.theme["colors.border"]
-    on_raised = {name: c.ensure_contrast(color, raised, 4) for name, color in (("text", look.text), ("accent", look.accent))}
+    on_raised = {name: c.ensure_contrast(color, raised) for name, color in (("text", look.text), ("accent", look.accent))}
     parts = {
         "fg": look.subtext, "bg": "-1", "hl": look.accent, "fg+": on_raised["text"], "bg+": raised, "hl+": on_raised["accent"],
         "gutter": "-1", "query": look.text, "prompt": look.lead, "pointer": look.accent, "marker": look.green,
@@ -542,7 +541,7 @@ def tide_colors(look: Look, style: str) -> dict[str, str]:
     # the same in every style
     strong = look.text if style == "rainbow" else look.lead
     out |= {"pwd_bg_color": shown, "pwd_color_anchors": on(shown, strong), "pwd_color_dirs": on(shown, look.subtext),
-            "pwd_color_truncated_dirs": c.ensure_contrast(look.muted, shown, 3)}
+            "pwd_color_truncated_dirs": theme.readable("colors.muted", shown)}
     out |= {"context_bg_color": shown, "context_color_default": on(shown, look.subtext),
             "context_color_root": on(shown, look.error), "context_color_ssh": on(shown, look.blue)}
     pill("jobs", shown, on(shown, look.green))
@@ -653,6 +652,11 @@ _TIDE_COLORS = ("os_bg_color", "os_color", "pwd_bg_color", "pwd_color_anchors", 
                 "prompt_color_separator_same_color")
 
 
+# Tide puts these into code that it evaluates, inside quotes (_tide_pwd.fish and fish_prompt.fish)
+_PASTED = {"prompt_icon_connection", "pwd_icon", "pwd_icon_home"}
+_CODE = "\"'\\$()" + "".join(map(chr, (*range(32), 127)))
+
+
 class Tide(Target):
     id = "tide"
     name = "Tide"
@@ -698,11 +702,15 @@ class Tide(Target):
             return {}
         known = {*_TIDE_COLORS, *_TIDE_LAYOUT}
 
-        def fine(value: object) -> bool:
-            return value is None or isinstance(value, list) and all(isinstance(v, str) for v in value)
+        def fine(name: str, value: object) -> bool:
+            """This file may come from an imported backup, and what is in it goes back into Tide's variables."""
+            if value is None:
+                return True
+            risky = _CODE if name in _PASTED else "\0"
+            return isinstance(value, list) and all(isinstance(v, str) and not set(risky) & set(v) for v in value)
 
         return {name: entry for name, entry in (data.items() if isinstance(data, dict) else ())
-                if name in known and isinstance(entry, dict) and fine(entry.get("before"))
+                if name in known and isinstance(entry, dict) and fine(name, entry.get("before"))
                 and isinstance(entry.get("ours"), list)}
 
     def _now(self, stage: Stage, names: Iterable[str]) -> dict[str, list[str] | None]:
@@ -766,6 +774,13 @@ _USUAL_NAMES = {"fg": "text", "foreground": "text", "bg": "background", "base": 
                 "overlay1": "muted", "overlay2": "subtext", "subtext0": "subtext", "subtext1": "subtext"}
 
 
+def _is_toml(text: str) -> bool:
+    try:
+        return tomllib.loads(text) is not None
+    except tomllib.TOMLDecodeError:
+        return False
+
+
 class Starship(Target):
     id = "starship"
     name = "Starship"
@@ -778,7 +793,9 @@ class Starship(Target):
     def detect(self, ctx: Ctx) -> str | None:
         if not ctx.has("starship"):
             return "Starship is not installed"
-        return None if self._config(ctx).is_file() else "Starship has no config; it already follows the terminal colours"
+        if not self._config(ctx).is_file():
+            return "Starship has no config; it already follows the terminal colours"
+        return noctalia.does_itself(ctx, "starship", self.name)
 
     def _without_us(self, stage: Stage) -> None:
         config = self._config(stage.ctx)
@@ -786,7 +803,8 @@ class Starship(Target):
             stage.remove_block(config, block)
         text = stage.read(config)
         if text and _SET_ASIDE in text:
-            stage.write(config, re.sub(rf"^{re.escape(_SET_ASIDE)}", "", text, flags=re.M))
+            back, gone = (re.sub(pattern, "", text, flags=re.M) for pattern in (f"^{_SET_ASIDE}", rf"^{_SET_ASIDE}.*\n?"))
+            stage.write(config, gone if _is_toml(gone) and not _is_toml(back) else back)  # a newer choice may stand elsewhere
 
     def _parse(self, stage: Stage) -> dict:
         config = self._config(stage.ctx)

@@ -36,7 +36,7 @@ class Problem:
 
 @dataclass
 class Sources:
-    """What belongs to a target, for backups. Folders are taken whole, minus backup.EXCLUDE."""
+    """What belongs to a target, for backups. Folders are taken whole, but for backup.EXCLUDE and what looks like a secret."""
 
     paths: list[Path] = field(default_factory=list)
     settings: list[tuple[str, str]] = field(default_factory=list)  # (provider, key)

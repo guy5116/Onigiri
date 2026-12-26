@@ -18,7 +18,8 @@ ELSEWHERE = {"colors", "wallpaper", "terminal", "fonts", "cursor", "icons", "nir
 
 
 class PAGE(Page):
-    title = "Apps"
+    title = "Apps and Claude Code"
+    content = "claude"
     intro = "A theme changes every app that is installed. Switch one off, and this theme leaves it as it is."
 
     def groups(self) -> Iterable[Gtk.Widget]:
@@ -27,10 +28,10 @@ class PAGE(Page):
         self._filled: Any = None
         self._place = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
         self._place.append(Adw.Spinner(width_request=32, height_request=32, halign=Gtk.Align.CENTER))
+        found = {section: fields for section, fields in schema.by_section().items() if section not in ELSEWHERE}
+        for section in sorted(found, key=lambda section: section != "claude"):  # what people look for comes first
+            yield self.settings(found[section], schema.SECTIONS.get(section, section.capitalize()))
         yield self._place
-        for section, fields in schema.by_section().items():
-            if section not in ELSEWHERE:
-                yield self.settings(fields, schema.SECTIONS.get(section, section.capitalize()))
         self.look()
 
     def look(self) -> None:

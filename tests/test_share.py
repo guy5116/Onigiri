@@ -104,6 +104,16 @@ def test_export_drops_hotkeys_that_mention_your_home(ctx, tmp_path):
     assert "close-window" in text and "Mod+X" not in text and str(ctx.home) not in text
 
 
+def test_export_drops_hotkeys_that_mention_your_name(ctx, tmp_path, monkeypatch):
+    monkeypatch.setattr(ctx, "home", ctx.home.parent / "alice")
+    kept = {"Mod+Q": "close-window", "Mod+S": 'spawn "systemctl" "--user" "suspend"', "Mod+W": 'focus-workspace "alice-work"'}
+    named = {"Mod+A": 'spawn "ssh" "alice@host"', "Mod+B": 'spawn "ls" "/run/media/alice/disk"',
+             "Mod+C": 'spawn "ssh" "-l" "Alice" "host"', "Mod+D": 'spawn-sh "ls ~alice/x"', "Mod+E": 'focus-workspace "alice"'}
+    Library(ctx).save(parse(THEME, "tekka").with_values({"keys.binds": {**kept, **named}}))
+    with zipfile.ZipFile(share.export_theme(ctx, "tekka", tmp_path)) as archive:
+        assert parse(archive.read("theme.toml").decode(), "tekka")["keys.binds"] == kept
+
+
 def test_a_bare_theme_file_works(ctx, tmp_path):
     path = tmp_path / "from a gist.toml"
     path.write_bytes(b"\xef\xbb\xbf" + THEME.replace('name = "Tekka"\n', "").replace("\n", "\r\n").encode())
@@ -143,6 +153,11 @@ def test_smuggled_commands_never_get_in(ctx, packed, keys, action):
 
 
 # ---- what else may be in there
+def test_a_shared_theme_cannot_end_the_session_without_asking(ctx, packed, keys):
+    path = packed({"theme.toml": THEME + '[keys]\n"Ctrl+V" = "quit skip-confirmation=true"\n'})
+    assert share.inspect_theme(ctx, path).theme["keys.binds"] == {"Ctrl+V": "quit"}
+
+
 def test_a_flood_of_warnings_is_cut_short(ctx, packed):
     text = THEME + "".join(f'"{"x" * 500}{i}" = 1\n' for i in range(400))
     warnings = share.inspect_theme(ctx, packed({"theme.toml": text})).theme.warnings

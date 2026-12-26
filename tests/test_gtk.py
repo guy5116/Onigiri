@@ -168,6 +168,26 @@ def test_your_own_later_lines_stay_later(home, ctx):
     assert css.read_text() == "window { color: red; }\n\n@define-color accent_bg_color blue;\n"
 
 
+def test_the_sheet_of_noctalia_stays_above(home, ctx):
+    """Its script adds an import at the end if there is none, and the last one wins."""
+    css = put(home / ".config/gtk-4.0/gtk.css", "window { color: red; }\n")
+    apply(GTK, DARK, ctx)
+    css.write_text(css.read_text() + '@import url("noctalia.css");\n')
+    assert not [note for note in apply(GTK, DARK, ctx)[0].notes if "gtk.css" in note]
+    text = css.read_text()
+    assert text.index("noctalia.css") < text.index("onigiri.css")
+    assert not apply(GTK, DARK, ctx)[0].file_changes()
+    apply(GTK, None, ctx, eject=True)
+    assert css.read_text().split() == ["window", "{", "color:", "red;", "}", "@import", 'url("noctalia.css");']
+
+
+def test_colours_below_the_theme_are_mentioned(home, ctx):
+    css = put(home / ".config/gtk-4.0/gtk.css", "")
+    apply(GTK, DARK, ctx)
+    css.write_text(css.read_text() + "@define-color accent_bg_color blue;\n")
+    assert any("accent_bg_color" in note for note in apply(GTK, DARK, ctx)[0].notes)
+
+
 def test_linked_dotfiles_stay_links(home, ctx):
     real = put(home / "dots/gtk.css", "window { color: red; }\n")
     link = home / ".config/gtk-4.0/gtk.css"
@@ -359,6 +379,30 @@ def test_kde_colors_only_where_they_are_used(home, ctx, installed):
                for v in values[name].values())
     apply(QT, None, ctx, eject=True)
     assert path.read_text() == own
+
+
+def test_kde_colors_for_windows_without_focus(home, ctx, installed):
+    """KDE keeps the title bars of these in a group of their own, which would stay in the old colours."""
+    installed()
+    path = put(home / ".config/kdeglobals", "[Colors:Header]\nBackgroundNormal=1,2,3\n\n"
+               "[Colors:Header][Inactive]\nBackgroundNormal=1,2,3\n")
+    apply(QT, DARK, ctx)
+    values = ini(path)
+    assert values["Colors:Header][Inactive"]["BackgroundNormal"] == values["Colors:Header"]["BackgroundNormal"] == "16,16,20"
+
+
+def test_kde_colors_are_left_to_noctalia(home, ctx, installed):
+    own = "[Colors:Window]\nBackgroundNormal=1,2,3\n"
+    path = put(home / ".config/kdeglobals", own)
+    installed("noctalia")
+    apply(QT, DARK, ctx)
+    assert "onigiri" in path.read_text()
+    put(home / ".config/noctalia/settings.toml", '[theme.templates]\nbuiltin_ids = ["kcolorscheme"]\n')
+    assert "Noctalia colours KDE apps itself" in QT.detect(ctx)
+    installed("noctalia", "qt6ct")  # the other half of this target goes on
+    assert QT.detect(ctx) is None
+    apply(QT, DARK, ctx)
+    assert path.read_text() == own and (home / ".config/qt6ct/colors/onigiri.conf").exists()
 
 
 def test_qt_follows_gtk(ctx, installed, monkeypatch):

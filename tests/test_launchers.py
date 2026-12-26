@@ -105,7 +105,8 @@ def test_rofi_replaces_colours_but_not_the_layout_of_a_theme(run, home, theme, p
     assert ours["window"] == {"background-color": "#101014ff", "border-color": "#e46767"}
     assert ours["element selected.normal"] == {"background-color": "#e46767", "text-color": "#101014"}
     keys = {key for properties in ours.values() for key in properties}
-    assert keys <= {"background-color", "text-color", "border-color", "handle-color", "placeholder-color"}
+    assert keys <= {"background-color", "text-color", "border-color", "handle-color", "placeholder-color", "separatorcolor"}
+    assert ours["*"]["separatorcolor"] == ours["*"]["border-color"], "or the lines keep the dark teal of rofi's own theme"
 
 
 def test_rofi_everything(run, home, theme, put):
@@ -210,3 +211,18 @@ def test_linked_config_folder(ctx, home, theme, name):
     get_targets([name])[0].render(theme, stage)
     changes = stage.file_changes()
     assert changes and all(change.path.is_relative_to(Path(home / ".config" / name)) for change in changes)
+
+
+@pytest.mark.parametrize("app, name, added, ours", [
+    ("tmux", ".config/tmux/tmux.conf", 'source-file -q "$XDG_CONFIG_HOME/tmux/themes/noctalia.conf"', "source-file -q"),
+    ("fuzzel", ".config/fuzzel/fuzzel.ini", "include=~/.config/fuzzel/themes/noctalia", "include="),
+])
+def test_what_noctalia_adds_at_the_end_does_not_win(run, put, theme, app, name, added, ours):  # noqa: F811
+    path = put(name, "# yours\n")
+    run(app, theme)
+    path.write_text(path.read_text() + added + "\n")
+    run(app, theme)
+    lines = [line for line in path.read_text().splitlines() if line.startswith(ours)]
+    assert lines[0] == added and "onigiri" in lines[-1] and len(lines) == 2
+    run(app, None)
+    assert added in path.read_text() and "onigiri" not in path.read_text()

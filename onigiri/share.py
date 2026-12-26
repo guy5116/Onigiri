@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import struct
 import tempfile
 import zipfile
@@ -51,10 +52,11 @@ class Incoming:
 # ---- giving
 def _without_personal(values: dict[str, Any], home: str) -> dict[str, Any]:
     """Paths mean nothing on another machine, and those in a home folder give away your user name."""
+    user = re.compile(rf"(?<![\w-]){re.escape(Path(home).name)}(?![\w-])", re.I)  # /run/media/alice, ssh alice@work, -l alice
     kept = {}
     for key, value in values.items():
         if key == "keys.binds":
-            value = {combo: action for combo, action in value.items() if home not in action}
+            value = {combo: action for combo, action in value.items() if home not in action and not user.search(action)}
         if value != {} and schema.field(key).kind != "path" and (key == "keys.binds" or home not in str(value)):
             kept[key] = value
     return kept
@@ -157,6 +159,8 @@ def _sort_binds(binds: dict[str, str]) -> tuple[dict[str, str], dict[str, str], 
         except ThemeError:
             broken += 1
             continue
+        if action.startswith("quit"):
+            action = "quit"  # niri asks before it ends the session, unless the theme says skip-confirmation=true
         (commands if keys.runs_command(action) else harmless)[combo] = action
     return harmless, commands, broken
 

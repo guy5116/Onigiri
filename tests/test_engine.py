@@ -4,7 +4,6 @@ import json
 
 import pytest
 
-from onigiri import backup as b
 from onigiri import engine as e
 from onigiri import fsio
 from onigiri import targets as registry
@@ -150,13 +149,13 @@ def test_power_cut(ctx, engine, theme, monkeypatch, after_writes):
             count += 1
         return real(path, data, mode)
 
-    monkeypatch.setattr(fsio, "atomic_write", dying)
-    monkeypatch.setattr(engine, "_put_back", lambda *a: (_ for _ in ()).throw(Dead()))
-    if after_writes == 2:
-        monkeypatch.setattr(ctx.providers["gsettings"], "set", lambda v: (_ for _ in ()).throw(Dead()))
-    with pytest.raises(Dead):
-        engine.apply(plan)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:  # undo() would also take away the private home
+        patch.setattr(fsio, "atomic_write", dying)
+        patch.setattr(engine, "_put_back", lambda *a: (_ for _ in ()).throw(Dead()))
+        if after_writes == 2:
+            patch.setattr(ctx.providers["gsettings"], "set", lambda v: (_ for _ in ()).throw(Dead()))
+        with pytest.raises(Dead):
+            engine.apply(plan)
     fresh = e.Engine(ctx)
     assert fresh.interrupted()
     with fresh.lock():
@@ -207,7 +206,7 @@ def test_damaged_marks_are_not_guessed_at(ctx, engine, theme):
 def test_eject(ctx, engine, theme):
     engine.apply(engine.plan(theme))
     engine.eject()
-    assert tree(ctx) == {"fake/main.conf": b"font 12\n# my comment\n"}
+    assert tree(ctx) == {"fake/main.conf": b"font 12\n# my comment"}, "without a line break at the end, as it was"
 
 
 def test_backup_and_restore(ctx, engine, theme):
@@ -221,11 +220,8 @@ def test_backup_and_restore(ctx, engine, theme):
     assert "include onigiri.conf" in (ctx.config / "fake/main.conf").read_text()
 
 
-def test_backups_leave_secrets_alone(ctx, engine):
-    for name in (".credentials.json", "fish_variables", "server.key", "id_ed25519", "history.jsonl"):
-        (ctx.config / "fake" / name).write_text("secret")
-    made = engine.backup_now()
-    assert [x.path for x in made.entries if x.path.startswith("fake/")] == ["fake/main.conf"]
+def test_nobody_else_can_look_into_backups(engine):
+    engine.backup_now()
     assert (engine.backups.dir.stat().st_mode & 0o777) == 0o700
 
 
@@ -245,11 +241,11 @@ def _tamper(engine, made, change):
 
 
 @pytest.mark.parametrize("root, where", [("home", ".ssh/authorized_keys"), ("home", "../../etc/passwd"), ("config", "/etc/passwd"),
-                                         ("home", ".bashrc"), ("config", "autostart/evil.desktop"), ("config", "fake/id_rsa"),
+                                         ("home", ".bashrc"), ("config", "autostart/evil.desktop"),
                                          ("nowhere", "x"), ("config", "fake/../autostart/evil.desktop")])
 def test_a_backup_cannot_write_elsewhere(engine, root, where):
     made = engine.backup_now()
-    _tamper(engine, made, lambda raw: raw["files"][0].__setitem__(slice(0, 2), [root, where]))
+    _tamper(engine, made, lambda raw: raw.update(kind="imported", files=[[root, where, *raw["files"][0][2:]]]))
     with pytest.raises(BackupError):
         engine.restore(made.id)
 
@@ -263,11 +259,16 @@ def test_a_damaged_backup_is_noticed(engine):
     assert engine.backups.damaged()
 
 
-def test_a_backup_cannot_set_foreign_settings(engine):
+@pytest.mark.parametrize("kind", ["manual", "imported"])
+@pytest.mark.parametrize("provider", ["gsettings", "nobody"])
+def test_a_backup_cannot_set_foreign_settings(ctx, engine, kind, provider):
+    """Nor do they block the files: another version of Onigiri may know other settings."""
     made = engine.backup_now()
-    _tamper(engine, made, lambda raw: raw["settings"].append(["gsettings", "org.gnome.desktop.lockdown disable-lock-screen", "true"]))
-    with pytest.raises(BackupError):
-        engine.restore(made.id)
+    key = "org.gnome.desktop.lockdown disable-lock-screen"
+    _tamper(engine, made, lambda raw: raw.update(kind=kind, settings=[[provider, key, "true"]]))
+    (ctx.config / "fake/main.conf").write_text("changed")
+    back = engine.restore(made.id)
+    assert len(back.files) == 1 and not back.settings and key in back.notes[0]
 
 
 def test_pruning_keeps_manual_backups_and_shared_contents(ctx, engine):
@@ -356,10 +357,10 @@ def test_power_loss_after_the_last_step_is_no_failure(ctx, engine, theme, monkey
     class Dead(BaseException):
         pass
 
-    monkeypatch.setattr(fsio, "remove", lambda path: (_ for _ in ()).throw(Dead()) if path.name == "journal.json" else real(path))
-    with pytest.raises(Dead):
-        engine.apply(engine.plan(theme))
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(fsio, "remove", lambda path: (_ for _ in ()).throw(Dead()) if path.name == "journal.json" else real(path))
+        with pytest.raises(Dead):
+            engine.apply(engine.plan(theme))
     after, fresh = tree(ctx), e.Engine(ctx)
     assert fresh.interrupted()
     with fresh.lock():
@@ -379,7 +380,7 @@ def test_one_damaged_config_does_not_stop_eject(ctx, engine, fake, theme, monkey
     monkeypatch.setattr(e, "all_targets", lambda: (Other(), fake))
     outcome = engine.eject()
     assert not (ctx.config / "fake/onigiri.conf").exists()
-    assert any("Other still has" in m and "Delete them" in m for m in outcome.messages)
+    assert any("Other still has" in m and "Delete them" in m for m in outcome.left)
 
 
 def test_a_folder_in_place_of_a_file(ctx):

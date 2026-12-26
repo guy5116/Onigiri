@@ -148,27 +148,27 @@ def theme_file(theme: Theme) -> str:
     def shimmer(color: str) -> str:
         """A step away from the background, or towards it where there is no room left."""
         moved = c.adjust(color, lightness=0.1 if dark else -0.1)
-        return moved if abs(c.oklch(moved)[0] - c.oklch(color)[0]) > 0.05 else c.mix(color, p.bg, 0.4)
+        return moved if abs(c.oklch(moved)[0] - c.oklch(color)[0]) > 0.05 else c.ensure_contrast(c.mix(color, p.bg, 0.4), p.bg, 3)
 
     named = {"red": p.red, "blue": p.blue, "green": p.green, "yellow": p.yellow, "purple": p.magenta,
              "orange": c.mix(p.red, p.yellow, 0.5), "pink": c.mix(p.magenta, p.red, 0.45), "cyan": p.cyan}
     rainbow = {**{name: named[name] for name in ("red", "orange", "yellow", "green", "blue")},
                "indigo": c.mix(p.blue, p.magenta, 0.5), "violet": p.magenta}
     groups: list[dict[str, str]] = [
-        {"claude": p.accent, "claudeShimmer": shimmer(p.accent), "text": p.fg, "inverseText": p.bg, "inactive": p.muted,
-         "inactiveShimmer": p.subtext, "subtle": c.ensure_contrast(p.border, p.bg, 2), "suggestion": p.secondary,
+        {"claude": p.accent, "claudeShimmer": shimmer(p.accent), "text": p.text, "inverseText": p.bg, "inactive": p.muted,
+         "inactiveShimmer": p.subtext, "subtle": c.ensure_contrast(p.border, p.bg, 3), "suggestion": p.secondary,
          "permission": p.info, "permissionShimmer": shimmer(p.info), "remember": p.info},
         {"success": p.success, "error": p.error, "warning": p.warning, "warningShimmer": shimmer(p.warning), "merged": p.magenta},
         {"promptBorder": p.muted, "promptBorderShimmer": p.subtext, "planMode": p.cyan, "autoAccept": p.magenta,
          "bashBorder": p.error, "ide": p.blue, "fastMode": p.yellow, "fastModeShimmer": shimmer(p.yellow),
          "effortUltra": shimmer(p.magenta)},
         # Backgrounds behind code: weak enough for the text on them
-        {"diffAdded": tint(p.bg, p.success, 0.16, p.fg), "diffRemoved": tint(p.bg, p.error, 0.16, p.fg),
-         "diffAddedDimmed": tint(p.bg, p.success, 0.08, p.fg), "diffRemovedDimmed": tint(p.bg, p.error, 0.08, p.fg),
-         "diffAddedWord": tint(p.bg, p.success, 0.36, p.fg), "diffRemovedWord": tint(p.bg, p.error, 0.36, p.fg)},
+        {"diffAdded": tint(p.bg, p.success, 0.16, p.text), "diffRemoved": tint(p.bg, p.error, 0.16, p.text),
+         "diffAddedDimmed": tint(p.bg, p.success, 0.08, p.text), "diffRemovedDimmed": tint(p.bg, p.error, 0.08, p.text),
+         "diffAddedWord": tint(p.bg, p.success, 0.36, p.text), "diffRemovedWord": tint(p.bg, p.error, 0.36, p.text)},
         {"userMessageBackground": p.surface, "userMessageBackgroundHover": p.overlay,
-         "bashMessageBackgroundColor": tint(p.bg, p.error, 0.1, p.fg), "memoryBackgroundColor": tint(p.bg, p.info, 0.1, p.fg),
-         "composerSidebarBackground": c.mix(p.bg, p.surface, 0.5), "selectionBg": tint(p.bg, p.fg, 0.22, p.fg)},
+         "bashMessageBackgroundColor": tint(p.bg, p.error, 0.1, p.text), "memoryBackgroundColor": tint(p.bg, p.info, 0.1, p.text),
+         "composerSidebarBackground": c.mix(p.bg, p.surface, 0.5), "selectionBg": tint(p.bg, p.fg, 0.22, p.text)},
         {"rate_limit_fill": p.accent, "rate_limit_empty": p.overlay, "briefLabelYou": p.secondary, "briefLabelClaude": p.accent},
         {f"{name}_FOR_SUBAGENTS_ONLY": color for name, color in named.items()},
         {f"rainbow_{name}": color for name, color in rainbow.items()},

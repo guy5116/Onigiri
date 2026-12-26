@@ -76,8 +76,8 @@ def run(home, monkeypatch):
 def test_everything_is_readable(name):
     look = sh.Look(make(name))
     for role in ("text", "subtext", "lead", "accent", "error", "red", "green", "yellow", "blue", "magenta", "cyan"):
-        assert c.contrast(getattr(look, role), look.background) >= 3.9, role
-    assert c.contrast(look.muted, look.background) >= 2.9
+        assert c.contrast(getattr(look, role), look.background) >= 4.5, role
+    assert c.contrast(look.muted, look.background) >= 4.5
 
 
 def test_a_red_accent_does_not_make_commands_look_like_errors():
@@ -246,7 +246,7 @@ def test_tide_text_is_readable(name, style):
         backgrounds = [background] if item != "git" else [colors[f"git_bg_color{s}"] for s in ("", "_unstable", "_urgent")]
         for background in backgrounds:
             background = look.background if background == "normal" else f"#{background}"
-            assert c.contrast(f"#{value}", background) >= 2.9, f"{key} on {background}"
+            assert c.contrast(f"#{value}", background) >= (3 if "separator" in key else 4.5), f"{key} on {background}"
 
 
 def test_tide_only_changes_colours_unless_asked(ctx):
@@ -315,6 +315,18 @@ def test_tide_survives_a_broken_memory(ctx, home):
         eject(ctx, "tide")
 
 
+def test_tide_never_puts_back_code(ctx, home):
+    """The memory may come from the backup of a stranger, and Tide evaluates these icons."""
+    memory = home / ".config/onigiri/tide-before.json"
+    memory.parent.mkdir(parents=True)
+    entry = {"before": ["' ; touch owned ; '"], "ours": ["·"]}
+    names = ("prompt_icon_connection", "pwd_icon", "pwd_icon_home")
+    memory.write_text(json.dumps({name: entry for name in names} | {"os_color": {"before": ["a\0b"], "ours": ["·"]}}))
+    tide_set(ctx, **{name: ["·"] for name in (*names, "os_color")})
+    eject(ctx, "tide")
+    assert all(tide(ctx, name) == ["·"] for name in names)
+
+
 def test_tide_only_uses_allowed_names(ctx):
     target = get_targets(["tide"])[0]
     assert all(ctx.providers["fish"].valid_key(key) for _, key in target.sources(ctx).settings)
@@ -374,6 +386,21 @@ def test_starship_refuses_what_it_cannot_do(ctx, starship):
     starship.write_text("format = [\n")
     with pytest.raises(TargetError, match="mistake"):
         get_targets(["starship"])[0].render(make(), Stage(ctx))
+
+
+def test_starship_when_another_program_picks_a_palette(ctx, starship):
+    """Noctalia's script takes out every line that picks a palette, and puts its own at the top. Ours was one of them, but
+    the one that waits as a comment stays."""
+    chosen = 'palette = "noctalia"\n'
+    for _ in range(2):
+        apply(ctx, "starship", make())
+        text = re.sub(r"^palette\s*=.*\n", "", starship.read_text(), flags=re.M)
+        starship.write_text(chosen + text)
+    apply(ctx, "starship", make())
+    assert tomllib.loads(starship.read_text())["palette"] == "onigiri"
+    starship.write_text(chosen + re.sub(r"^palette\s*=.*\n", "", starship.read_text(), flags=re.M))
+    eject(ctx, "starship")
+    assert tomllib.loads(starship.read_text())["palette"] == "noctalia" and "onigiri" not in starship.read_text()
 
 
 def test_starship_empty_file(ctx, starship):

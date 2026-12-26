@@ -5,14 +5,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 from onigiri import color as c
+from onigiri import fsio, schema
 from onigiri.ctx import Ctx
+from onigiri.desktop import alike
+from onigiri.engine import Engine
 from onigiri.errors import OnigiriError
 from onigiri.keys import NiriConfig
 from onigiri.targets.gtk import INTERFACE, plain
+from onigiri.targets.terminals import Kitty
+from onigiri.theme import READ_ON as THEME_READ_ON
+from onigiri.theme import Theme
 
 # niri's own defaults, and ordinary values for the rest
 USUAL: dict[str, Any] = {
@@ -73,14 +81,23 @@ def _niri(ctx: Ctx) -> dict[str, Any]:
     return found
 
 
-def _interface(ctx: Ctx) -> dict[str, Any]:
-    provider = ctx.providers["gsettings"]
-    if not provider.available():
+def _yours(ctx: Ctx, provider: str, keys: Iterable[str]) -> dict[str, str | None]:
+    """Settings as they would be without a theme. The font of the theme in use is not yours, the one from before it is."""
+    if not ctx.providers[provider].available():
         return {}
+    found, originals = ctx.providers[provider].get(keys), Engine(ctx).state()["originals"]
+    for key, value in found.items():
+        known = originals.get(f"{provider} {key}")
+        if known and any(alike(value, ours) for ours in known["ours"]):
+            found[key] = known["before"]
+    return found
+
+
+def _interface(ctx: Ctx) -> dict[str, Any]:
     names = {"cursor-theme": "cursor.theme", "icon-theme": "icons.theme", "font-name": "fonts.ui",
              "monospace-font-name": "fonts.mono"}
     found: dict[str, Any] = {}
-    for full, value in provider.get([f"{INTERFACE} {name}" for name in names]).items():
+    for full, value in _yours(ctx, "gsettings", [f"{INTERFACE} {name}" for name in names]).items():
         text = plain(value)
         if not text:
             continue
@@ -94,24 +111,45 @@ def _interface(ctx: Ctx) -> dict[str, Any]:
 
 
 def _wallpaper(ctx: Ctx) -> dict[str, Any]:
-    provider = ctx.providers["noctalia"]
-    value = provider.get(["wallpaper"])["wallpaper"] if provider.available() else None
+    value = _yours(ctx, "noctalia", ["wallpaper"]).get("wallpaper")
     if not value:
         return {}
     paths = list(json.loads(value).values()) if value.startswith("{") else [value]
     return next(({"wallpaper.path": p} for p in paths if isinstance(p, str) and p.startswith("/") and Path(p).is_file()), {})
 
 
+# kitty's name -> ours, and what its value means there
+KITTY: dict[str, tuple[str, Callable[[str], Any]]] = {
+    "font_family": ("terminal.font", lambda text: None if text in ("monospace", "auto") else text),
+    "font_size": ("terminal.font_size", float), "background_opacity": ("terminal.opacity", float),
+    "window_padding_width": ("terminal.padding", lambda text: round(float(text.split()[0]) * 96 / 72)),
+    "cursor_shape": ("terminal.cursor_shape", str.lower),
+    "cursor_blink_interval": ("terminal.cursor_blink", lambda text: float(text.split()[0]) != 0),
+    "cursor_trail": ("terminal.cursor_trail", lambda text: float(text) != 0), "tab_bar_style": ("terminal.tab_style", str)}
+
+
+def _kitty(ctx: Ctx) -> dict[str, Any]:
+    """What kitty.conf says itself. What it includes is mostly themes. As in kitty, the last line of a name counts."""
+    text = (fsio.read_bytes(Kitty().folder(ctx) / "kitty.conf") or b"").decode("utf-8", "replace")
+    found: dict[str, Any] = {}
+    for name, value in re.findall(r"^[ \t]*(\w+)[ \t]+(.*\S)", text, re.M):
+        if name in KITTY:
+            key, read = KITTY[name]
+            with contextlib.suppress(OnigiriError, ValueError):  # a way of writing it that a theme does not know
+                found[key] = schema.field(key).check(read(value))
+    return found
+
+
 def look_around(ctx: Ctx) -> dict[str, Any]:
-    """Setting -> what applies now if the theme leaves it alone. Starts programs, so not on the main loop."""
-    found = dict(USUAL)
-    for part in (_interface, _niri, _wallpaper):
+    """Setting -> how you have it yourself, as far as that can be found out. Starts programs, so not on the main loop."""
+    found: dict[str, Any] = {}
+    for part in (_interface, _niri, _kitty, _wallpaper):
         with contextlib.suppress(OnigiriError, ValueError, TypeError, AttributeError, OSError):
             found |= part(ctx)
     return found
 
 
-def readable(role: str, theme: Any) -> str:
+def readable(role: str, theme: Theme) -> str:
     """How well a colour of the theme can be read where it is used: good, weak, unreadable, or "" if it is not for text."""
     if role not in READ_ON:
         return ""
@@ -120,13 +158,7 @@ def readable(role: str, theme: Any) -> str:
     return "good" if ratio >= good else "weak" if ratio >= good * 2 / 3 else "unreadable"
 
 
-_ON = "colors.background"
-# text role -> what it stands on, and the contrast from which it reads well (WCAG; hints may be quieter)
-READ_ON: dict[str, tuple[str, float]] = {
-    "colors.text": (_ON, 4.5), "colors.subtext": (_ON, 4.5), "colors.muted": (_ON, 3), "colors.accent": (_ON, 3),
-    "colors.secondary": (_ON, 3), "colors.success": (_ON, 3), "colors.warning": (_ON, 3), "colors.error": (_ON, 3),
-    "colors.info": (_ON, 3), "colors.accent_text": ("colors.accent", 4.5),
-    "terminal.foreground": ("terminal.background", 4.5), "terminal.selection_fg": ("terminal.selection_bg", 4.5),
-    "terminal.cursor_text": ("terminal.cursor", 3),
-    **{f"terminal.color{i}": ("terminal.background", 3) for i in (*range(1, 8), *range(9, 16))},
-}
+# text role -> what it stands on, and the contrast from which it reads well. The accent is no text, but has to stand out
+READ_ON: dict[str, tuple[str, float]] = {"colors.accent": ("colors.background", 3)}
+for _text, _ground, _least in THEME_READ_ON:
+    READ_ON.setdefault(_text, (_ground, _least))

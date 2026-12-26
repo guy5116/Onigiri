@@ -7,7 +7,7 @@ from onigiri.gui.pages.base import SettingsPage
 
 class PAGE(SettingsPage):
     title = "Windows"
-    intro = "How niri draws windows. What says “Not changed” stays as your niri config has it."
+    intro = "How niri draws windows. What you do not change here stays as your niri config has it."
     parts = (
         ("Space and corners", "", ("niri.gaps", "niri.corner_radius", "niri.inactive_opacity")),
         ("Border", "", ("niri.border", "niri.border_width", "niri.border_active", "niri.border_active2", "niri.border_angle",

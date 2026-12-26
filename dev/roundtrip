@@ -51,7 +51,7 @@ def trip(job):
     again = run("apply", first, "--dry-run").stdout
     if "diff" in again or "@@" in again:
         wrong.append(f"a second apply would change something again:\n{again[:1500]}")
-    backup = run("backup", "create", "first").stdout
+    run("backup", "create", "first")
     run("apply", second)
     two = tree(box)
     if two == one:

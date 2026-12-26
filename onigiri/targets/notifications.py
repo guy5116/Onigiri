@@ -6,16 +6,18 @@ of restyling the first, and a lock screen that does not start leaves the session
 
 from __future__ import annotations
 
+import os
 import re
 import signal
 from collections.abc import Sequence
 from pathlib import Path
 
 from onigiri import color as c
+from onigiri import fsio
 from onigiri.ctx import Ctx
 from onigiri.schema import Field
 from onigiri.stage import FileChange, SettingChange, Stage
-from onigiri.targets.apps import App, poke, running, text_on, tint
+from onigiri.targets.apps import App, poke, running
 from onigiri.targets.base import HEADER, Sources, Target
 from onigiri.theme import Theme
 
@@ -42,7 +44,7 @@ class Mako(App):
     section = "notifications"
     summary = "Colours of notifications, by urgency."
     fields = (
-        Field("notifications.radius", "int", "Corner radius", "How round notifications are.", min=0, max=40, unit="px"),
+        Field("notifications.radius", "int", "Round corners", "How round notifications are.", min=0, max=40, unit="px"),
         Field("notifications.border_width", "int", "Border width", min=0, max=12, unit="px"),
     )
 
@@ -53,13 +55,14 @@ class Mako(App):
 
     def render(self, theme: Theme, stage: Stage) -> None:
         own = self.folder(stage.ctx) / "onigiri"
-        surface, text = theme["colors.surface"], theme["colors.text"]
+        surface = theme["colors.surface"]
+        text = theme.readable("colors.text", surface)
+        progress = c.ensure_contrast(c.mix(surface, theme["colors.accent"], 0.35), text)  # it is behind the text
 
         def urgency(name: str, border: str) -> str:
             return f"\n[urgency={name}]\n" + lines(
-                background_color=surface, text_color=c.ensure_contrast(text, surface), border_color=border,
-                progress_color=f"over {tint(surface, theme['colors.accent'], 0.35, text)}", font=font(theme),
-                border_size=theme["notifications.border_width"], border_radius=theme["notifications.radius"])
+                background_color=surface, text_color=text, border_color=border, progress_color=f"over {progress}",
+                font=font(theme), border_size=theme["notifications.border_width"], border_radius=theme["notifications.radius"])
 
         # As sections, because those win over the general options of your config wherever they are, while your own
         # sections still win over these.
@@ -85,7 +88,8 @@ class Mako(App):
 
 
 class Dunst(App):
-    """dunst reads every .conf in dunstrc.d by itself, but only next to a dunstrc of your own."""
+    """dunst reads every .conf in dunstrc.d by itself, but only next to a dunstrc of your own. That one replaces the packaged
+    dunstrc, so if you have none yet, it starts as a copy of that."""
 
     id = "dunst"
     name = "dunst"
@@ -95,18 +99,27 @@ class Dunst(App):
     def _own(self, ctx: Ctx) -> Path:
         return self.folder(ctx) / "dunstrc.d/90-onigiri.conf"
 
+    @staticmethod
+    def _packaged() -> str:
+        """The dunstrc that dunst reads as long as you have none."""
+        folders = [Path(d) for d in os.environ.get("XDG_CONFIG_DIRS", "").split(":") if d.startswith("/")] or [SYSTEM / "xdg"]
+        found = (fsio.read_bytes(folder / "dunst/dunstrc") for folder in (*folders, SYSTEM))
+        return next(filter(None, found), b"").decode("utf-8", "replace")
+
     def render(self, theme: Theme, stage: Stage) -> None:
         rc, surface = self.folder(stage.ctx) / "dunstrc", theme["colors.surface"]
-        if not stage.exists(rc) or stage.get_block(rc, "start") is not None:
-            stage.set_block(rc, "start", "# Your own settings can go below. The colours are in dunstrc.d, which dunst reads "
-                            "only if this file exists.", comment="#")
+        if stage.remove_block(rc, "start") or not stage.exists(rc):
+            if not stage.exists(rc):
+                stage.write(rc, self._packaged())
+            stage.set_block(rc, "start", "# This file is yours to change. It began as a copy of the packaged one, which dunst no "
+                            "longer reads.\n# The colours are in dunstrc.d.", comment="#", at="start")
         shape = {"font": f'"{font(theme)}"' if font(theme) else None, "frame_width": theme["notifications.border_width"],
                  "corner_radius": theme["notifications.radius"], "separator_color": "frame"}
 
         def urgency(name: str, frame: str) -> str:
             return (f'\n[urgency_{name}]\n    background = "{surface}"\n'
-                    f'    foreground = "{c.ensure_contrast(theme["colors.text"], surface)}"\n'
-                    f'    frame_color = "{frame}"\n    highlight = "{theme["colors.accent"]}"\n')
+                    f'    foreground = "{theme.readable("colors.text", surface)}"\n'
+                    f'    frame_color = "{frame}"\n    highlight = "{theme.readable("colors.accent", surface, ratio=3)}"\n')
 
         stage.write(self._own(stage.ctx), f"# {HEADER}\n\n[global]\n"
                     + "".join(f"    {key} = {value}\n" for key, value in shape.items() if value is not None)
@@ -119,7 +132,9 @@ class Dunst(App):
         return []
 
     def eject(self, stage: Stage) -> None:
-        stage.remove_block(self.folder(stage.ctx) / "dunstrc", "start")
+        rc = self.folder(stage.ctx) / "dunstrc"
+        if stage.remove_block(rc, "start") and stage.read(rc) == self._packaged():
+            stage.delete(rc)
         if stage.exists(self._own(stage.ctx)):
             stage.delete(self._own(stage.ctx))
 
@@ -169,11 +184,12 @@ class SwayNC(Styled):
 
     def css(self, theme: Theme, person: str) -> str:
         bg, surface, overlay = theme["colors.background"], theme["colors.surface"], theme["colors.overlay"]
-        text, border = c.ensure_contrast(theme["colors.text"], surface), theme["colors.border"]
+        border = theme["colors.border"]
+        text = theme.readable("colors.text", bg, surface, overlay, border)
         width, radius = theme["notifications.border_width"], theme["notifications.radius"]
         colors = {"cc-bg": bg, "noti-border-color": border, "noti-bg-darker": bg, "noti-bg-hover": overlay,
                   "noti-bg-focus": overlay, "noti-close-bg": overlay, "noti-close-bg-hover": border, "text-color": text,
-                  "text-color-disabled": theme["colors.muted"], "bg-selected": theme["colors.accent"]}
+                  "text-color-disabled": theme.readable("colors.muted", bg, surface), "bg-selected": theme["colors.accent"]}
         extra = {"noti-bg": ", ".join(map(str, c.rgb(surface))), "noti-bg-alpha": "1",
                  "border": None if width is None else f"{width}px solid {border}",
                  "border-radius": None if radius is None else f"{radius}px"}
@@ -230,10 +246,10 @@ class Waybar(Styled):
 
         def state(names: str, role: str) -> str:
             rule = ",\n".join(f"window#waybar {name}" for name in names.split(", "))
-            return f"{rule} {{\n  color: {c.ensure_contrast(get(role), bg)};\n}}\n"
+            return f"{rule} {{\n  color: {theme.readable(f'colors.{role}', bg)};\n}}\n"
 
         def alarm(name: str) -> str:
-            return f"window#waybar {name} {{\n  background: {get('error')};\n  color: {text_on(get('error'), bg, text)};\n}}\n"
+            return f"window#waybar {name} {{\n  background: {get('error')};\n  color: {c.text_on(get('error'), bg, text)};\n}}\n"
 
         roles = ("background", "surface", "overlay", "border", "text", "subtext", "muted", "accent", "accent_text", "secondary",
                  "success", "warning", "error", "info")
@@ -253,12 +269,12 @@ window#waybar .module {{
 /* Workspaces */
 window#waybar #workspaces button {{
   background: transparent;
-  color: {c.ensure_contrast(get("subtext"), bg)};
+  color: {theme.readable("colors.subtext", bg)};
 }}
 
 window#waybar #workspaces button:hover {{
   background: {get("overlay")};
-  color: {c.ensure_contrast(text, get("overlay"))};
+  color: {theme.readable("colors.text", get("overlay"))};
 }}
 
 window#waybar #workspaces button.active,
@@ -269,7 +285,7 @@ window#waybar #workspaces button.focused {{
 
 window#waybar #workspaces button.urgent {{
   background: {get("error")};
-  color: {text_on(get("error"), bg, text)};
+  color: {c.text_on(get("error"), bg, text)};
 }}
 
 window#waybar button label {{
@@ -289,7 +305,7 @@ tooltip, menu {{
 }}
 
 tooltip label, menu menuitem {{
-  color: {c.ensure_contrast(text, get("surface"))};
+  color: {theme.readable("colors.text", get("overlay"))};
 }}
 
 menu menuitem:hover {{

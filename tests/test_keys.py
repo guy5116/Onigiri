@@ -276,6 +276,34 @@ def test_key_store(ctx):
     assert list(store.load()) == ["Mod+U"]
 
 
+@pytest.mark.parametrize("head", ["", "[keys]  # mine\n"])
+def test_what_you_write_in_the_file_stays(ctx, head):
+    store = KeyStore(ctx)
+    store.path.parent.mkdir(parents=True)
+    store.path.write_text(f"""# for the left hand
+{head}"Mod+T" = "close-window"  # not a terminal
+"Mod+B" = 'spawn "firefox"'""")
+    store.set("Mod+T", "maximize-column")
+    store.set("Mod+A", 'spawn "foot"')
+    assert store.path.read_text() == f"""# for the left hand
+{head}"Mod+T" = "maximize-column"  # not a terminal
+"Mod+B" = 'spawn "firefox"'
+"Mod+A" = 'spawn "foot"'
+"""
+    store.unset("Mod+B")
+    assert set(store.load()) == {"Mod+T", "Mod+A"} and "for the left hand" in store.path.read_text()
+
+
+def test_hotkeys_written_in_one_line_are_not_lost(ctx):
+    store = KeyStore(ctx)
+    store.path.parent.mkdir(parents=True)
+    store.path.write_text('keys = { "Mod+T" = "close-window" }\n')
+    with pytest.raises(OnigiriError) as error:
+        store.set("Mod+A", "maximize-column")
+    assert "one hotkey per line" in error.value.hint
+    assert store.path.read_text() == 'keys = { "Mod+T" = "close-window" }\n'
+
+
 @pytest.mark.parametrize("text, message", [
     ("nonsense", "keys.toml"), ("[keys]\n'Mod+T' = 3\n", "in quotes"), ("keys = 3", "table"),
     ("[keys]\n'Mod+Foo' = 'quit'\n", "Foo"),

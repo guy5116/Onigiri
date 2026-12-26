@@ -15,7 +15,7 @@ from gi.repository import Adw, GLib, Gtk
 from onigiri.engine import Outcome, Plan
 from onigiri.errors import ConflictError, OnigiriError
 from onigiri.gui import dialogs
-from onigiri.stage import FileChange, SettingChange
+from onigiri.stage import FileChange, SettingChange, count
 from onigiri.targets import Target
 from onigiri.theme import Theme
 
@@ -33,10 +33,6 @@ class Changed(Exception):
 
 def alike(a: Plan, b: Plan) -> bool:
     return a.files == b.files and a.settings == b.settings
-
-
-def count(number: int, thing: str) -> str:
-    return f"{number} {thing}{'' if number == 1 else 's'}"
 
 
 def summary(files: Sequence[FileChange], settings: Sequence[SettingChange]) -> str:
@@ -112,8 +108,9 @@ class Review(Adw.Dialog):
         view.add_top_bar(Adw.HeaderBar())
         view.add_bottom_bar(bottom)
         self.set_child(view)
-        self.connect("closed", lambda _: self._closed())
+        self.connect("closed", lambda _: setattr(window, "on_progress", lambda text: None))
         window.on_progress = self._progress
+        dialogs.let_go(self, window.jobs, "plan")
         self.make_plan()
 
     def _wait(self) -> Gtk.Widget:
@@ -125,10 +122,6 @@ class Review(Adw.Dialog):
 
     def _progress(self, text: str) -> None:
         self._doing.set_label(text)
-
-    def _closed(self) -> None:
-        self.window.jobs.forget("plan")
-        self.window.on_progress = lambda text: None
 
     # ---- planning
     def make_plan(self) -> None:
@@ -153,8 +146,7 @@ class Review(Adw.Dialog):
             GLib.idle_add(lambda: page.get_vadjustment().set_value(self._scrolled) and False)
         nothing = plan.empty and not plan.fatal
         self.button.set_sensitive(not plan.fatal)
-        in_use = plan.theme.slug == self.window.current
-        self.button.set_label("Apply" if not nothing else "Close" if in_use else "Use this theme")
+        self.button.set_label("Apply" if not nothing else "Close" if self._done(plan) else "Use this theme")
         self._safe.set_label("Leave out the apps with a problem, or fix it first." if plan.fatal else
                              "" if nothing else "Your configs are backed up first. You can undo this with one click.")
         self._safe.set_visible(bool(self._safe.get_label()))
@@ -204,7 +196,7 @@ class Review(Adw.Dialog):
     @staticmethod
     def _notes(plan: Plan) -> Gtk.Widget | None:
         rows = []
-        for text in dict.fromkeys(plan.notes):
+        for text in plan.notes:
             made = dialogs.row(dialogs.sentence(text))
             made.set_title_lines(0)
             rows.append(made)
@@ -217,11 +209,12 @@ class Review(Adw.Dialog):
                 rows.append(self._app(target, plan, [], []))
             elif target in plan.targets and any(changes := plan.of(target)):
                 rows.append(self._app(target, plan, *changes))
-        return dialogs.group("Apps", "Switch an app off to leave it as it is this time.", *rows) if rows else None
+        words = "Switch an app off to leave it as it is this time." if self.only is None else ""
+        return dialogs.group("Apps", words, *rows) if rows else None
 
     def _app(self, target: Target, plan: Plan, files: list[FileChange], settings: list[SettingChange]) -> Gtk.Widget:
         out = target.id in self.left_out
-        words = "Left out this time" if out else target.summary
+        words = "Left out this time" if out else summary(files, settings)
         made = dialogs.fold(target.name, words, enable_expansion=not out)
         switch = Gtk.Switch(active=not out, valign=Gtk.Align.CENTER, tooltip_text=f"Change {target.name}")
         switch.update_property([Gtk.AccessibleProperty.LABEL], [f"Change {target.name}"])
@@ -276,22 +269,27 @@ class Review(Adw.Dialog):
         self.make_plan()
 
     # ---- doing it
+    def _done(self, plan: Plan) -> bool:
+        """There is nothing to write, and not even a note to make that this theme is in use now."""
+        return plan.empty and (self.window.was_applied(plan.theme) or plan.partial and plan.theme.slug == self.window.current)
+
     def apply(self) -> None:
         plan, window = self.plan, self.window
         if not plan or self._applying or window.jobs.changing:
             return
-        if plan.empty and plan.theme.slug == window.current:
+        if self._done(plan):
             self.close()
             return
         if self.own:
-            try:
-                self.theme = window.editor.save()
+            editor = window.editor
+            try:  # without edits there is nothing to save, and an included theme stays one
+                self.theme = editor.save() if editor.dirty or editor.changed_elsewhere else editor.theme
             except (OnigiriError, OSError) as error:
                 self.close()
-                if isinstance(error, ConflictError):
+                if editor.dirty and isinstance(error, ConflictError):
                     window.save()  # asks what to do about it
                 else:
-                    window.show_error(error, "The theme could not be saved, so nothing was applied")
+                    window.show_error(error, "Nothing was applied")
                 return
         theme, only, skip, engine = replace(self.theme, _cache={}), self.only, sorted(self.left_out), window.engine
 
@@ -305,7 +303,7 @@ class Review(Adw.Dialog):
         self.set_can_close(False)
         self._stack.set_visible_child_name("wait")
         self.button.set_sensitive(False)
-        window.jobs.change("Applying the theme", work, self._applied, self._not_applied)
+        window.change("Applying the theme", work, self._applied, self._not_applied)
 
     def _applied(self, outcome: Outcome) -> None:
         self._finish()

@@ -529,7 +529,7 @@ class Fetch(Target):
         Field("fetch.label", "color", "Labels", "Names in front of the values.", lambda r: r("colors.accent")),
         Field("fetch.logo", "color", "Logo", "Works together with your own ~/.config/fetch/logo.txt.",
               lambda r: r("colors.text")),
-        Field("fetch.logo_shade", "color", "Darker part of the logo", "Likewise.", lambda r: r("colors.subtext")),
+        Field("fetch.logo_shade", "color", "Darker part of the logo", default=lambda r: r("colors.subtext")),
         Field("fetch.speed", "float", "Speed", "1 is normal, 0 stands still.", min=0, max=10),
         Field("fetch.spin", "enum", "Spins around", choices=("x", "y", "xy")),
         Field("fetch.shading", "enum", "Drawn with", "ascii: letters and signs. blocks and sextants are finer.",
@@ -557,7 +557,7 @@ class Fetch(Target):
             stage.write(config, "\n".join(_FETCH_LISTS) + "\n")
         look = Look(theme)
         # The logo colours only apply to a logo.txt; fetch's own logos bring their colours from the terminal.
-        lines = [f"label_color={self._label(look, look.fit(theme['fetch.label']))}",
+        lines = [f"label_color={self._label(look, theme.readable('fetch.label', look.background))}",
                  f"logo_inner={c.sgr(look.fit(theme['fetch.logo'], 3))}",
                  f"logo_outer={c.sgr(look.fit(theme['fetch.logo_shade'], 2))}"]
         for name, key in (("shading_mode", "shading"), ("light", "light"), ("spin", "spin"), ("speed", "speed"), ("size", "size"),

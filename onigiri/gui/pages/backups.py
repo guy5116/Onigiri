@@ -9,11 +9,12 @@ from typing import Any
 from gi.repository import Adw, Gtk
 
 from onigiri.backup import Backup
-from onigiri.engine import Outcome
+from onigiri.engine import Back, Outcome
 from onigiri.gui import dialogs
 from onigiri.gui.pages.base import Page
-from onigiri.gui.review import amount, change_rows, count
-from onigiri.stage import FileChange, SettingChange
+from onigiri.gui.review import amount, change_rows
+from onigiri.gui.rows import pretty
+from onigiri.stage import FileChange, count
 from onigiri.targets import Target, all_targets
 
 KINDS = {"manual": "Made by you", "auto": "Automatic", "imported": "Imported"}
@@ -64,9 +65,10 @@ class PAGE(Page):
         self._filled = found
         backups, state = found
         history = state["history"]
-        self._needed = {step.get("backup") for step in history}
+        self._needed = {step["backup"] for step in history}
         last = history[-1] if history else None
-        self._last.set_subtitle(f"{_words(last.get('note', ''))}, {dialogs.when(last.get('time', 0))}" if last else
+        self._last.set_subtitle(f"{_change(last['note'])}, {dialogs.when(last.get('time', 0))}" +
+                                (". Undone, but not all of it" if last.get("waiting") else "") if last else
                                 "Nothing has been changed yet")
         self._undo.set_sensitive(bool(last) and not self.window.jobs.changing)
         while child := self._place.get_first_child():
@@ -78,9 +80,8 @@ class PAGE(Page):
         if own:
             self._place.append(dialogs.group("Yours", "", *(self._row(b) for b in own)))
         if before:
-            self._place.append(dialogs.group("Before Onigiri",
-                                             "How everything looked before the first theme. It is never deleted "
-                                             "automatically.", *(self._row(b) for b in before)))
+            self._place.append(dialogs.group("Before Onigiri", "Made before your first theme. It is never deleted automatically.",
+                                             *(self._row(b) for b in before)))
         if automatic:
             rows: list[Gtk.Widget] = [self._row(b) for b in automatic[:SHOWN]]
             if len(automatic) > SHOWN:
@@ -95,9 +96,8 @@ class PAGE(Page):
                                                    "itself."))
 
     def _row(self, backup: Backup) -> Gtk.Widget:
-        files = sum(1 for entry in backup.entries if entry.sha256)
-        title = _words(backup.note) if backup.note else KINDS.get(backup.kind, "Backup")
-        made = dialogs.row(title, f"{dialogs.when(backup.created)}, {count(files, 'file')}, {dialogs.size(backup.size)}")
+        made = dialogs.row(_title(backup), f"{count(len(backup.held), 'file')}, {dialogs.size(backup.size)}, "
+                                           f"{dialogs.when(backup.created)}{', imported' * (backup.kind == 'imported')}")
         made.set_activatable(True)
         made.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
         made.connect("activated", lambda _: self.look(backup))
@@ -112,12 +112,11 @@ class PAGE(Page):
 
         def done(made: Backup) -> None:
             self._note.set_text("")
-            files = sum(1 for entry in made.entries if entry.sha256)
-            self.window.toast(f"Backed up {count(files, 'file')} and {count(len(made.settings), 'setting')}.")
+            self.window.toast(f"Backed up {count(len(made.held), 'file')} and {count(len(made.settings), 'setting')}.")
             self.window.tell_all("Left out of the backup", made.skipped)
             self.load()
 
-        self.window.jobs.change("Backing up your configs", lambda: engine.backup_now(note), done)
+        self.window.change("Backing up your configs", lambda: engine.backup_now(note), done)
 
     def choose_import(self) -> None:
         dialogs.choose_file(self.window, "Import a backup", dialogs.BACKUPS, self.import_file)
@@ -129,20 +128,20 @@ class PAGE(Page):
             self.load()
             self.window.toast("Imported. Compare it with now before you restore it.")
 
-        self.window.jobs.change("Importing the backup", lambda: store.import_(path), done)
+        self.window.change("Importing the backup", lambda: store.import_(path), done)
 
     def eject(self) -> None:
         engine = self.window.engine
 
         def done(outcome: Outcome) -> None:
-            self.window.changed_desktop("Onigiri is out of your configs." if outcome.files else "Onigiri was in none of them.",
-                                        outcome)
+            self.window.changed_desktop("Onigiri is out of your configs." if outcome.backup else "Onigiri was in none of them.",
+                                        outcome, "When that is solved, remove Onigiri once more")
 
         dialogs.ask(self.window, "Remove Onigiri from all configs?",
                     "Your apps look as they did without it. Your themes and backups "
                     "stay, and you can undo this. The boot look has its own way back, on the page Boot.",
                     [("remove", "Remove", "destructive")],
-                    lambda _: self.window.jobs.change("Removing Onigiri from your configs", engine.eject, done))
+                    lambda _: self.window.change("Removing Onigiri from your configs", engine.eject, done))
 
     # ---- for dev/gui-shot
     def shoot_look(self) -> None:
@@ -155,13 +154,21 @@ class PAGE(Page):
         self.window.jobs.change("Backing up", lambda: self.window.engine.backup_now("Before the weekend"), done)
 
 
-def _words(note: str) -> str:
-    """The engine's short notes, for people: "apply ume" -> "Before applying ume"."""
-    for start, words in (("apply ", "Before applying "), ("undo ", "Before undoing: "), ("restore ", "Before restoring "),
-                         ("eject", "Before removing Onigiri")):
-        if note.startswith(start):
-            return dialogs.clean(words + note.removeprefix(start), 120)
-    return dialogs.clean(note, 120) or "Backup"
+def _title(backup: Backup) -> str:
+    """Your own note, or the engine's in words for people: "apply ume" -> "Before applying Ume"."""
+    if backup.note == "before Onigiri":
+        return "Your desktop as it was"
+    what, _, more = backup.note.partition(" ")
+    known = {"apply": f"Before applying {pretty(more)}", "undo": f"Before undoing: {_change(more)}",
+             "restore": "Before restoring a backup", "eject": "Before removing Onigiri"} if backup.kind == "auto" else {}
+    return dialogs.clean(known.get(what, backup.note), 120) or KINDS.get(backup.kind, "Backup")
+
+
+def _change(note: str) -> str:
+    """What was changed: "apply ume" -> "Applied Ume"."""
+    what, _, more = note.partition(" ")
+    known = {"apply": f"Applied {pretty(more)}", "restore": "Restored a backup", "eject": "Removed Onigiri from all configs"}
+    return dialogs.clean(known.get(what, note), 120)
 
 
 class Look(Adw.Dialog):
@@ -173,11 +180,11 @@ class Look(Adw.Dialog):
         super().__init__(title="Backup", content_width=600, content_height=660)
         self.page, self.window, self.backup, self.needed = page, page.window, backup, needed
         self.only: list[str] | None = None
-        self.changes: tuple[Sequence[FileChange], Sequence[SettingChange]] = ((), ())
+        self.back = Back()
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_start=14, margin_end=14, margin_top=4,
                             margin_bottom=18)
-        self._box.append(dialogs.label(_words(backup.note), "title-2"))
-        theme = f", while {dialogs.clean(backup.theme, 60)} was in use" if backup.theme else ""
+        self._box.append(dialogs.label(_title(backup), "title-2"))
+        theme = f", while {dialogs.clean(pretty(backup.theme), 60)} was in use" if backup.theme else ""
         self._box.append(dialogs.label(f"{KINDS.get(backup.kind, 'Backup')}, {dialogs.when(backup.created)}{theme}", "dim-label"))
         self._difference = Adw.Bin()
         self._box.append(self._difference)
@@ -192,7 +199,7 @@ class Look(Adw.Dialog):
         view.add_top_bar(Adw.HeaderBar())
         view.add_bottom_bar(self.button)
         self.set_child(view)
-        self.connect("closed", lambda _: self.window.jobs.forget("compare"))
+        dialogs.let_go(self, self.window.jobs, "compare", "backup apps")
         self.compare()
 
     # ---- compared with now
@@ -208,16 +215,22 @@ class Look(Adw.Dialog):
         if not text or not hasattr(error, "message"):
             self.window.show_error(error)
 
-    def _compared(self, changes: tuple[list[FileChange], list[SettingChange]]) -> None:
-        self.changes = changes
-        files, settings = changes
-        if not files and not settings:
-            self._difference.set_child(dialogs.group("Compared with now", "Everything already is as in this backup."))
-            return
-        self.button.set_sensitive(not self.window.jobs.changing)
-        self._difference.set_child(dialogs.group("Compared with now",
-                                                 f"Restoring changes {amount(files, settings)}. Lines with + "
-                                                 "come back, lines with - go away.", *change_rows(self.window, files, settings)))
+    def _compared(self, back: Back) -> None:
+        self.back = back
+        files, settings = back
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        if files or settings:
+            self.button.set_sensitive(True)
+            box.append(dialogs.group("Compared with now", f"Restoring changes {amount(files, settings)}. Lines with + "
+                                     "come back, lines with - go away.", *change_rows(self.window, files, settings)))
+        else:
+            box.append(dialogs.group("Compared with now", "Everything already is as in this backup."))
+        if back.left or back.notes:
+            rows = [dialogs.row(dialogs.sentence(text)) for text in (*back.left, *back.notes)]
+            for row in rows:
+                row.set_title_lines(0)
+            box.append(dialogs.group("What stays as it is now", "", *rows))
+        self._difference.set_child(box)
 
     def _apps(self) -> Gtk.Widget:
         """Restore everything, or only some apps. Which apps a backup covers is worked out in the background."""
@@ -254,14 +267,20 @@ class Look(Adw.Dialog):
     def _choose(self) -> None:
         only = [name for name, check in self._checks.items() if check.get_active()] if self._fold.get_enable_expansion() else None
         self._fold.set_subtitle("Now: everything in this backup" if only is None else f"Now: {count(len(only), 'app')}")
-        if only != self.only:
-            self.only = only
+        if only == self.only:
+            return
+        self.only = only
+        if only == []:
+            self.window.jobs.forget("compare")
+            self.button.set_sensitive(False)
+            self._difference.set_child(dialogs.group("Compared with now", "Choose at least one app."))
+        else:
             self.compare()
 
     # ---- what is in it
     def _inside(self) -> Gtk.Widget:
         backup, ctx, store = self.backup, self.window.ctx, self.window.engine.backups
-        fold = dialogs.fold("What is inside", f"{count(len(backup.entries), 'file')}, {count(len(backup.settings), 'setting')}")
+        fold = dialogs.fold("What is inside", f"{count(len(backup.held), 'file')}, {count(len(backup.settings), 'setting')}")
 
         def fill(*_: object) -> None:
             if not fold.get_expanded() or getattr(fold, "filled", False):
@@ -269,6 +288,7 @@ class Look(Adw.Dialog):
             fold.filled = True
             lines = [ctx.tilde(store.path_of(e)) + ("" if e.sha256 else "  (did not exist)") for e in backup.entries]
             lines += [f"{key} = {'not set' if value is None else value}" for _, key, value in backup.settings]
+            lines += [f"Left out: {text}" for text in backup.skipped]
             fold.add_row(Gtk.ListBoxRow(child=dialogs.diff_view("\n".join(" " + line for line in lines)), activatable=False,
                                         focusable=False))
 
@@ -285,35 +305,50 @@ class Look(Adw.Dialog):
 
     # ---- doing something
     def restore(self) -> None:
-        files, settings = self.changes
-        engine, name = self.window.engine, self.backup.id
+        files, settings = self.back
+        window, engine, name, only = self.window, self.window.engine, self.backup.id, self.only
 
         def answered(_: str) -> None:
-            self.close()
-            self.window.jobs.change("Restoring the backup", lambda: engine.commit_restore(name, files, settings),
-                                    lambda outcome: self.window.changed_desktop("Restored.", outcome),
-                                    lambda error: self.window.show_error(error, "Nothing was restored"))
+            if window.change("Restoring the backup", lambda: engine.commit_restore(name, files, settings, only),
+                             lambda outcome: window.changed_desktop("Restored.", outcome,
+                                                                    "When that is solved, restore the backup once more"),
+                             lambda error: window.show_error(error, "Nothing was restored")):
+                self.close()
 
+        care = self._programs(files)
         dialogs.ask(self.window, "Restore this backup?",
-                    f"This changes {amount(files, settings)}. How things are now is backed up "
-                    "first, so you can undo it.", [("restore", "Restore", "suggested")], answered)
+                    f"{care}This changes {amount(files, settings)}. How things are now is backed up first, so you can undo it.",
+                    [("restore", "Restore", "destructive" if care else "suggested")], answered, careful=bool(care))
+
+    def _programs(self, files: Sequence[FileChange]) -> str:
+        """Somebody else's configs can do more than look different."""
+        if self.backup.kind != "imported":
+            return ""
+        store, wanted = self.window.engine.backups, {change.path for change in files}
+        able = [store.path_of(entry) for entry in self.backup.held if store.can_run(entry)]
+        names = [dialogs.clean(path.name, 40) for path in able if path in wanted]
+        if not names:
+            return ""
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        return (f"This backup was imported, and some of its files can start programs: {', '.join(names[:3])}{more}. "
+                "Restore it only if you trust whoever made it.\n\n")
 
     def export(self) -> None:
-        store, name = self.window.engine.backups, self.backup.id
-        dialogs.choose_target(self.window, "Export backup", f"onigiri-backup-{name}.tar.gz", lambda path: self.window.jobs.change(
+        window, store, name = self.window, self.window.engine.backups, self.backup.id
+        dialogs.choose_target(window, "Export backup", f"onigiri-backup-{name}.tar.gz", lambda path: window.change(
             "Exporting the backup", lambda: store.export(name, path),
-            lambda made: self.window.toast(f"Exported to {self.window.ctx.tilde(made)}. Look through it before you share it.")))
+            lambda made: window.toast(f"Exported to {window.ctx.tilde(made)}. Look through it before you share it.")))
 
     def delete(self) -> None:
-        store, name = self.window.engine.backups, self.backup.id
+        page, window, name = self.page, self.window, self.backup.id
+
+        def deleted(_: object) -> None:
+            page.load()
+            window.toast("Deleted.")
 
         def answered(_: str) -> None:
-            self.close()
-            self.window.jobs.change("Deleting the backup", lambda: store.delete(name), lambda _: self._deleted())
+            if window.change("Deleting the backup", lambda: window.engine.backups.delete(name), deleted):
+                self.close()
 
         dialogs.ask(self.window, "Delete this backup?", "It is gone for good. Your configs stay as they are.",
                     [("delete", "Delete", "destructive")], answered)
-
-    def _deleted(self) -> None:
-        self.page.load()
-        self.window.toast("Deleted.")

@@ -325,7 +325,7 @@ def test_fetch_without_config_still_lists_everything(ctx, home):
 
 @pytest.mark.parametrize("color", ["#ffffff", "#e8e6e3", "#e46767", "#7aa2f7", "#010203", "#c8c8c8", "#64c8ff"])
 def test_fetch_label_is_never_cut_off(color):
-    theme = parse(f'[colors]\nbackground="#101014"\ntext="#dddddd"\naccent="#e46767"\n', "t")
+    theme = parse('[colors]\nbackground="#101014"\ntext="#dddddd"\naccent="#e46767"\n', "t")
     code = f.Fetch()._label(f.Look(theme), color)
     assert len(code) <= 15
     near = f._to_hex(code) or theme.ansi[int(code.split(";")[-1])]

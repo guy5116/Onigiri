@@ -4,8 +4,12 @@ Layout of ~/.local/share/onigiri/backups (readable by you only):
   <id>/manifest.json   which files and settings, with their checksums
   objects/ab/cdef...   the contents, stored once however many backups share them
 
-Restoring trusts nothing: checksums are verified, and only places that some target declares as its own can be written.
-That matters for backups imported from elsewhere, which could otherwise plant files such as ~/.ssh/authorized_keys.
+A full backup leaves out what looks like a secret, links to folders and what is far too large, and says so in `skipped`. The
+backup of a change holds exactly the files of that change, whatever they are called, or the change does not happen.
+
+Restoring checks the checksums. An imported backup stays marked as one for good, and may only write to places that some target
+declares as its own, so it cannot plant ~/.ssh/authorized_keys. But those places include shell and editor configs, which can start
+any program. That is why `Backups.can_run` exists, and why people are asked before it is restored.
 """
 
 from __future__ import annotations
@@ -19,27 +23,42 @@ import secrets
 import shutil
 import tarfile
 import time
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from onigiri import __version__, fsio
 from onigiri.ctx import Ctx
 from onigiri.errors import BackupError, OnigiriError
-from onigiri.stage import FileChange, SettingChange
+from onigiri.stage import visible
 
 FORMAT = 1
-MAX_FILE = 25 * 1024 * 1024
+MAX_FILE = fsio.MAX_CONFIG  # what can be changed has to fit into a backup
 MAX_TOTAL = 512 * 1024 * 1024
 MAX_FILES = 20000
+MAX_MANIFEST = 8 * 1024 * 1024  # of an imported backup; enough for MAX_FILES, and JSON takes 25 times as much memory
 KEEP_AUTO = 40
 KINDS = ("manual", "auto", "imported")
-# Never copied, whatever a target declares: secrets, histories, caches, version control
-EXCLUDE = (".git", "__pycache__", "*.pyc", "node_modules", ".credentials.json", ".claude.json", "*credential*", "*secret*",
-           "*.key", "*.pem", "*.kdbx", "*.enc", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*.token", "token", "tokens.json", "*history*", "fish_variables*",
-           "clipboard", "*.log", "*.lock", "*.sock", ".onigiri-*.tmp", "buffers", "backups", "lazy-lock.json")
+# Not worth copying, and not worth a word
+EXCLUDE = (".git", "__pycache__", "*.pyc", "node_modules", "*.log", "*.lock", "*.sock", "*".join(fsio.TEMPORARY))
+# Names that usually mean a password, a key or a history. The word has to be the last one in front of an ending that can hold
+# such a thing: "design-tokens.css", "password-prompt.lua" and "clipboard-history.kdl" are ordinary configs
+_SECRET = re.compile(
+    r"\.env(\..*)?|\.netrc|\.npmrc|\.pgpass|\.claude\.json|auth\.json|hosts\.yml|fish_variables.*|cookies(\.\w+)?|client_secret.*"
+    r"|.*\.(key|pem|kdbx|gpg|p12|pfx|enc|token)|id_(rsa|dsa|ecdsa|ed25519).*|\.(ssh|gnupg|password-store)"
+    r"|(.*[._-])?(credentials?|secrets?|passwords?|passwd|tokens?|api[_-]?keys?)"
+    r"(\.(json|toml|ya?ml|txt|ini|conf|cfg|env|lua|vim|fish|sh|bash|zsh|py|kdl|bak|old))?")
+_HISTORY = re.compile(r".*history(\.(txt|jsonl?|db|sqlite3?|bak|old))?")
+# What only says how something looks. Everything else in a config folder can start programs: shells, niri, kitty, Lua...
+_LOOKS = (".css", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".jxl", ".gif", ".svg", ".ttf", ".otf",
+          ".theme", ".tmtheme", ".txt", ".md")
+_LOOK_FOLDERS = ("btop/", "cava/", "swaylock/", "noctalia/palettes/")
 _ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
+_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+
+Setting = tuple[str, str]  # provider, key
 
 
 @dataclass(frozen=True)
@@ -60,23 +79,64 @@ class Backup:
     theme: str = ""
     entries: list[Entry] = field(default_factory=list)
     settings: list[tuple[str, str, str | None]] = field(default_factory=list)  # provider, key, value
-    skipped: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)  # what was left out and why, for people
+    only: list[str] | None = None  # the targets it covers. None: all of them. Empty: the files of one change
+    originals: dict[str, dict[str, Any]] | None = None  # what the engine knew about these settings. None: an older version
 
     @property
     def size(self) -> int:
         return sum(e.size for e in self.entries)
 
+    @property
+    def held(self) -> list[Entry]:
+        """The files that are in it. The other entries only say that a file did not exist."""
+        return [e for e in self.entries if e.sha256]
+
 
 def excluded(name: str) -> bool:
-    lowered = name.lower()
-    return any(fnmatch.fnmatchcase(lowered, pattern) for pattern in EXCLUDE)
+    return any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in EXCLUDE)
+
+
+def secret(name: str, *, folder: bool = False) -> bool:
+    """Does this name look like one for passwords, keys or a history?"""
+    return bool(_SECRET.fullmatch(name.lower()) or not folder and _HISTORY.fullmatch(name.lower()))
+
+
+class _Plain(tarfile.TarInfo):
+    """Only plain files. Long-name and pax headers would be read into memory whole, whatever size they claim."""
+
+    def _proc_member(self, tar):
+        if self.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+            raise tarfile.ReadError("it holds something other than plain files")
+        return super()._proc_member(tar)
+
+
+class _LeftOut:
+    """What did not get into a backup. A folder with hundreds of such files makes one line."""
+
+    def __init__(self, ctx: Ctx):
+        self.ctx = ctx
+        self._found: dict[tuple[str, Path], list[Path]] = {}
+
+    def add(self, path: Path, why: str) -> None:
+        self._found.setdefault((why.replace(str(path), "it"), path.parent), []).append(path)
+
+    def words(self) -> list[str]:
+        lines = []
+        for (why, folder), paths in self._found.items():
+            if len(paths) > 3:
+                lines.append(f"{self.ctx.tilde(folder)}, {len(paths)} files: {why}")
+            else:
+                lines += [f"{self.ctx.tilde(path)}: {why}" for path in paths]
+        return sorted(lines)
 
 
 class Backups:
-    def __init__(self, ctx: Ctx):
+    def __init__(self, ctx: Ctx, needed: Callable[[], set[str]] = set):
         self.ctx = ctx
         self.dir = ctx.own_data / "backups"
         self.objects = self.dir / "objects"
+        self._needed = needed  # the ones that undo needs; raises if that is not clear right now
 
     # ---- names of places
     def _roots(self) -> dict[str, Path]:
@@ -92,7 +152,17 @@ class Backups:
         pure = PurePosixPath(entry.path)
         if entry.root not in self._roots() or not entry.path or pure.is_absolute() or ".." in pure.parts or "\0" in entry.path:
             raise BackupError(f"the backup names a place it must not: {entry.root}/{entry.path!r}")
+        try:
+            os.fsencode(entry.path)
+        except UnicodeEncodeError:
+            raise BackupError(f"the backup holds a name that no file can have: {entry.path!r}") from None
         return self._roots()[entry.root] / pure
+
+    @staticmethod
+    def can_run(entry: Entry) -> bool:
+        """Is this file a program, or a config that can start some? If in doubt, yes."""
+        looks = entry.path.lower().endswith(_LOOKS) or entry.root == "config" and entry.path.startswith(_LOOK_FOLDERS)
+        return bool(entry.mode & 0o111) or not looks
 
     def _allowed(self) -> list[Path]:
         from onigiri.targets import all_targets
@@ -105,12 +175,25 @@ class Backups:
     def may_write(self, path: Path, allowed: Sequence[Path] | None = None) -> bool:
         path = Path(os.path.normpath(path))
         try:
-            _, relative = self._split(path)
+            self._split(path)
         except BackupError:
             return False
-        if any(excluded(part) for part in PurePosixPath(relative).parts):
-            return False
         return any(path == place or path.is_relative_to(place) for place in (allowed or self._allowed()))
+
+    def _odd_name(self, path: Path) -> bool:
+        """Would a full backup have left this out because of a name in it? Themes may be called whatever you like."""
+        themes = self.ctx.user_themes
+        parts = path.relative_to(themes).parts[1:] if path.is_relative_to(themes) else path.relative_to(self.ctx.home).parts \
+            if path.is_relative_to(self.ctx.home) else path.parts
+        return any(excluded(part) or secret(part, folder=i < len(parts) - 1) for i, part in enumerate(parts))
+
+    def would_hold(self, path: Path, places: Iterable[Path]) -> bool:
+        """Would a full backup of these places have this file, if it had been there? Else it proves nothing that it is missing."""
+        for place in places:
+            if path == place or path.is_relative_to(place):
+                between = [p for p in path.parents if p != place and p.is_relative_to(place)]
+                return path == place or not self._odd_name(path) and not any(map(Path.is_symlink, between))
+        return False
 
     # ---- contents
     def _object(self, sha: str) -> Path:
@@ -121,7 +204,7 @@ class Backups:
     def _store(self, data: bytes) -> str:
         sha = fsio.digest(data)
         path = self._object(sha)
-        if not path.exists():
+        if not path.exists() or fsio.read_bytes(path) != data:  # missing, or damaged since
             fsio.atomic_write(path, data, 0o600)
         return sha
 
@@ -136,59 +219,119 @@ class Backups:
         return data
 
     # ---- making backups
-    def _collect(self, paths: Iterable[Path], skipped: list[str]) -> list[Path]:
-        found: dict[Path, None] = {}
-        for start in paths:
-            start = Path(os.path.normpath(start))
-            if start.is_dir():
-                for folder, folders, names in os.walk(start):
-                    folders[:] = sorted(d for d in folders if not excluded(d))
-                    for name in sorted(names):
-                        if not excluded(name):
-                            found[Path(folder) / name] = None
-            else:
-                found[start] = None  # also if missing: "was not there" is worth remembering
-            if len(found) > MAX_FILES:
-                raise BackupError(f"{self.ctx.tilde(start)} holds more than {MAX_FILES} files; that cannot be right")
-        return list(found)
+    def _collect(self, places: Iterable[Path], left_out: _LeftOut) -> list[Path]:
+        """All files in these places, small ones first, so that a folder of pictures does not crowd out the configs."""
+        found: dict[Path, int] = {}
+        for place in places:
+            place = Path(os.path.normpath(place))
+            for path in self._walk(place, left_out) if place.is_dir() else (place,):
+                try:
+                    found[path] = path.stat().st_size
+                except OSError:
+                    found[path] = 0  # "was not there" is worth remembering
+        ordered = sorted(found, key=found.__getitem__)
+        for path in ordered[MAX_FILES:]:
+            left_out.add(path, f"the backup already holds {MAX_FILES} files")
+        return ordered[:MAX_FILES]
 
-    def create(self, paths: Iterable[Path], settings: Iterable[tuple[str, str]] = (), *, kind: str = "manual", note: str = "",
-               theme: str = "", contents: dict[Path, bytes | None] | None = None) -> Backup:
-        """Copy files and settings. `contents` avoids reading files a second time (and seeing a different version)."""
+    def _walk(self, start: Path, left_out: _LeftOut) -> Iterator[Path]:
+        count = 0
+        def unreadable(error: OSError) -> None:
+            left_out.add(Path(error.filename), f"cannot read it: {error.strerror}")
+
+        for folder, folders, names in os.walk(start, onerror=unreadable):
+            here = Path(folder)
+            for name in folders[:]:
+                if excluded(name):
+                    folders.remove(name)
+                elif (here / name).is_symlink():
+                    real = self.ctx.tilde(os.path.realpath(here / name))
+                    left_out.add(here / name, f"a link to the folder {real}, which is not followed")
+                elif here != self.ctx.user_themes and secret(name, folder=True):
+                    folders.remove(name)
+                    left_out.add(here / name, "its name looks like a secret")
+            for name in names:
+                path = here / name
+                if excluded(name):
+                    continue
+                if secret(name) or path.is_symlink() and secret(Path(os.path.realpath(path)).name):
+                    left_out.add(path, "its name looks like a secret or a history")
+                    continue
+                count += 1
+                if count > MAX_FILES:
+                    left_out.add(start, f"it has more than {MAX_FILES} files; the rest is not in the backup")
+                    return
+                yield path
+
+    def create(self, places: Iterable[Path] = (), settings: Iterable[Setting] = (), *, kind: str = "manual", note: str = "",
+               theme: str = "", only: list[str] | None = None, originals: Mapping[str, dict[str, Any]] | None = None,
+               contents: Mapping[Path, bytes | None] | None = None, values: Mapping[Setting, str | None] | None = None) -> Backup:
+        """Copy files and settings. The caller holds the lock.
+
+        `contents` and `values` are what a change is about to replace, already read. Such a backup is complete or fails.
+        """
+        try:
+            return self._create(places, settings, Backup("", time.time(), kind, note.strip()[:200], theme, only=only),
+                                originals or {}, contents, values)
+        except OSError as error:
+            raise BackupError(f"the backup could not be written: {error.strerror or error}", "Nothing was changed.") from error
+
+    def _create(self, places: Iterable[Path], settings: Iterable[Setting], backup: Backup,
+                originals: Mapping[str, dict[str, Any]], contents: Mapping[Path, bytes | None] | None,
+                values: Mapping[Setting, str | None] | None) -> Backup:
         fsio.private_dir(self.dir)
         fsio.private_dir(self.objects)
-        backup = Backup(self._new_id(), time.time(), kind, note.strip()[:200], theme)
-        total = 0
-        for path in self._collect(paths, backup.skipped):
+        self._drop_half_made()
+        backup.id = self._new_id()
+        left_out, total = _LeftOut(self.ctx), 0
+        for path in self._collect(places, left_out) if contents is None else contents:
             try:
-                data = contents[path] if contents is not None and path in contents else fsio.read_bytes(path, MAX_FILE)
+                data = fsio.read_bytes(path, MAX_FILE) if contents is None else contents[path]
                 root, relative = self._split(path)
             except OnigiriError as error:
-                if kind == "auto":
-                    raise  # an incomplete safety net is none
-                backup.skipped.append(f"{self.ctx.tilde(path)}: {error.message}")
+                if contents is not None:
+                    raise
+                left_out.add(path, error.message)
+                continue
+            if data is None and contents is None and path.is_symlink():  # to a drive that is not here right now, say
+                left_out.add(path, "a link to a file that does not exist")
                 continue
             if data is None:
                 backup.entries.append(Entry(root, relative, None))
                 continue
+            if contents is None and total + len(data) > MAX_TOTAL:
+                left_out.add(path, f"the backup already holds {total // 1024 // 1024} MB")
+                continue
             total += len(data)
-            if total > MAX_TOTAL:
-                raise BackupError(f"this would be more than {MAX_TOTAL // 1024 // 1024} MB of configs; that cannot be right")
-            backup.entries.append(Entry(root, relative, self._store(data), len(data), path.stat().st_mode & 0o777))
+            try:
+                mode = path.stat().st_mode & 0o777
+            except FileNotFoundError:  # gone since it was read
+                mode = 0o644
+            backup.entries.append(Entry(root, relative, self._store(data), len(data), mode))
+        backup.entries.sort(key=lambda e: (e.root, e.path))
+        silent = self._add_settings(backup, settings) if values is None else []
+        if values is not None:
+            backup.settings = [(provider, key, value) for (provider, key), value in values.items()]
+        backup.skipped = left_out.words() + silent
+        names = {f"{provider} {key}" for provider, key, _ in backup.settings}
+        backup.originals = {name: entry for name, entry in originals.items() if name in names}
+        self._save(backup)
+        return backup
+
+    def _add_settings(self, backup: Backup, settings: Iterable[Setting]) -> list[str]:
+        """Returns whose settings are missing, because they do not answer. That is not the same as "not set"."""
         wanted: dict[str, list[str]] = {}
+        silent = []
         for provider, key in settings:
             wanted.setdefault(provider, []).append(key)
         for provider, keys in wanted.items():
             try:
                 values = self.ctx.providers[provider].get(keys)
             except OnigiriError as error:
-                if kind == "auto":
-                    raise
-                backup.skipped.append(f"{provider}: {error.message}")
+                silent.append(f"the settings of {self.ctx.providers[provider].name}: {error.message}")
                 continue
             backup.settings += [(provider, key, values[key]) for key in keys]
-        self._save(backup)
-        return backup
+        return silent
 
     def _new_id(self) -> str:
         while True:
@@ -198,11 +341,12 @@ class Backups:
 
     def _save(self, backup: Backup) -> None:
         manifest = {"format": FORMAT, "onigiri": __version__, "id": backup.id, "created": backup.created, "kind": backup.kind,
-                    "note": backup.note, "theme": backup.theme, "skipped": backup.skipped,
+                    "note": backup.note, "theme": backup.theme, "only": backup.only, "skipped": backup.skipped,
                     "files": [[e.root, e.path, e.sha256, e.size, e.mode] for e in backup.entries],
-                    "settings": [list(s) for s in backup.settings]}
+                    "settings": [list(s) for s in backup.settings], "originals": backup.originals}
         folder = fsio.private_dir(self.dir / backup.id)
-        fsio.atomic_write(folder / "manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False).encode(), 0o600)
+        # plain ASCII, because file names need not be valid UTF-8
+        fsio.atomic_write(folder / "manifest.json", json.dumps(manifest, indent=1).encode(), 0o600)
 
     # ---- looking at them
     def _parse(self, data: bytes) -> Backup:
@@ -213,11 +357,15 @@ class Backups:
             entries = [Entry(str(r), str(p), None if s is None else str(s), int(size), int(mode) & 0o777)
                        for r, p, s, size, mode in raw["files"]]
             settings = [(str(p), str(k), None if v is None else str(v)) for p, k, v in raw["settings"]]
-            backup = Backup(str(raw["id"]), float(raw["created"]), str(raw["kind"]), str(raw["note"])[:200], str(raw["theme"])[:64],
-                            entries, settings, [str(s) for s in raw.get("skipped", [])])
-        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            kind = raw["kind"] if raw["kind"] in KINDS else "imported"
+            whole = kind != "auto" and any(e.root == "config" and e.path.startswith("onigiri/") for e in entries)
+            only = raw.get("only", None if whole else [])  # older versions did not write it down
+            backup = Backup(str(raw["id"]), float(raw["created"]), kind, str(raw["note"])[:200], str(raw["theme"])[:64],
+                            entries, settings, [str(s) for s in raw.get("skipped", [])],
+                            None if only is None else [str(t) for t in only], sound_originals(raw.get("originals")))
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as error:
             raise BackupError("the backup's list of contents is damaged") from error
-        if not _ID.match(backup.id) or len(entries) > MAX_FILES:
+        if not _ID.match(backup.id) or len(entries) > MAX_FILES or not 0 <= backup.created < 1e11:
             raise BackupError("the backup's list of contents is damaged")
         for entry in entries:
             self.path_of(entry)
@@ -226,11 +374,13 @@ class Backups:
         return backup
 
     def load(self, backup_id: str) -> Backup:
+        """By its id, or the start of it. `latest` is the newest one that you made yourself."""
         if backup_id in ("latest", "last"):
-            everything = self.list()
-            if not everything:
-                raise BackupError("there are no backups yet", "Make one with `onigiri backup create`.")
-            return everything[0]
+            mine = [b for b in self.list() if b.kind == "manual"]
+            if not mine:
+                raise BackupError("there are no backups made by you yet", "Make one with `onigiri backup create`. Automatic and "
+                                  "imported ones go by their id, see `onigiri backup list`.")
+            return mine[0]
         if not _ID.match(backup_id):
             matches = [b for b in self.list() if b.id.startswith(backup_id)] if backup_id else []
             if len(matches) == 1:
@@ -238,89 +388,111 @@ class Backups:
             raise BackupError(f"there is no backup {backup_id!r}", "See `onigiri backup list`.")
         data = fsio.read_bytes(self.dir / backup_id / "manifest.json")
         if data is None:
-            raise BackupError(f"there is no backup {backup_id!r}", "See `onigiri backup list`.")
+            why = "the backup has no list of contents" if self.holds(backup_id) else f"there is no backup {backup_id!r}"
+            raise BackupError(why, "See `onigiri backup list`.")
         return self._parse(data)
+
+    def holds(self, backup_id: str) -> bool:
+        """Also if it is damaged."""
+        return bool(_ID.match(backup_id)) and (self.dir / backup_id).is_dir()
+
+    def _ids(self) -> list[str]:
+        return sorted(folder.name for folder in self.dir.iterdir() if self.holds(folder.name)) if self.dir.is_dir() else []
 
     def list(self) -> list[Backup]:
         """Newest first. Damaged ones are left out; `onigiri doctor` reports them."""
         found = []
-        if self.dir.is_dir():
-            for folder in self.dir.iterdir():
-                if _ID.match(folder.name):
-                    try:
-                        found.append(self.load(folder.name))
-                    except OnigiriError:
-                        continue
+        for backup_id in self._ids():
+            try:
+                found.append(self.load(backup_id))
+            except OnigiriError:
+                continue
         return sorted(found, key=lambda b: b.created, reverse=True)
 
     def damaged(self) -> list[str]:
         """Full check of every backup, for doctor."""
         bad = []
-        if self.dir.is_dir():
-            for folder in sorted(self.dir.iterdir()):
-                if _ID.match(folder.name):
-                    try:
-                        for entry in self.load(folder.name).entries:
-                            self.content(entry)
-                    except OnigiriError as error:
-                        bad.append(f"{folder.name}: {error.message}")
+        for backup_id in sorted({*self._ids()} - {*self._half_made()}):
+            try:
+                for entry in self.load(backup_id).entries:
+                    self.content(entry)
+            except OnigiriError as error:
+                bad.append(f"{backup_id}: {error.message}")
         return bad
 
     # ---- going back
-    def changes(self, backup: Backup, only: Sequence[Path] | None = None) -> tuple[list[FileChange], list[SettingChange]]:
-        """What restoring would change right now. Nothing is written; the engine does that, with its own safety net."""
-        allowed = self._allowed()
-        files = []
+    def files(self, backup: Backup, within: Sequence[Path] | None = None) -> Iterator[tuple[Path, Entry]]:
+        """The files that may be put back. Raises BackupError if an imported backup names one that is none of our business."""
+        # Your own may name places that another environment (KITTY_CONFIG_DIRECTORY...) pointed to
+        allowed = self._allowed() if backup.kind == "imported" else None
         for entry in backup.entries:
             path = self.path_of(entry)
-            if only is not None and not any(path == o or path.is_relative_to(o) for o in only):
+            if within is not None and not any(path == place or path.is_relative_to(place) for place in within):
                 continue
-            if not self.may_write(path, allowed):
+            if allowed is not None and not self.may_write(path, allowed):
                 raise BackupError(f"the backup wants to write {self.ctx.tilde(path)}, which Onigiri does not manage",
                                   "If this backup is not from you, do not use it.")
-            after = self.content(entry)
-            before = fsio.read_bytes(path)
-            if before != after:
-                files.append(FileChange(path, before, after, entry.mode))
-        settings = []
-        wanted: dict[str, dict[str, str | None]] = {}
-        for provider, key, value in backup.settings:
-            if provider not in self.ctx.providers or not self.ctx.providers[provider].valid_key(key):
-                raise BackupError(f"the backup holds an unknown setting: {provider} {key!r}")
-            wanted.setdefault(provider, {})[key] = value
-        for provider, values in wanted.items():
-            if not self.ctx.providers[provider].available():
-                continue
-            now = self.ctx.providers[provider].get(values)
-            settings += [SettingChange(provider, k, now[k], v) for k, v in values.items() if now[k] != v]
-        return files, settings
+            yield path, entry
 
-    # ---- tidying up
+    def refused(self, backup: Backup, path: Path) -> str:
+        """Why this file of an imported backup is not taken, or ""."""
+        if backup.kind != "imported" or not self._odd_name(path):
+            return ""
+        return "not taken from an imported backup, because its name looks like a secret"
+
+    def check_settings(self, backup: Backup, settings: Iterable[tuple[str, str, str | None]]) -> None:
+        """No code from somebody else. Settings that we do not know are never set, whoever they are from."""
+        for provider, key, value in settings:
+            source = self.ctx.providers.get(provider)
+            if backup.kind == "imported" and source and source.valid_key(key) and not source.harmless(key, value):
+                raise BackupError(f"the backup puts code or nonsense into the setting {key}", "Do not use it.")
+
+    # ---- tidying up. Never beside a running change, whose backup has contents but no list yet
+    def _lock(self):
+        return fsio.lock(self.ctx.own_state / "lock")
+
     def delete(self, backup_id: str) -> None:
-        backup = self.load(backup_id)
-        shutil.rmtree(self.dir / backup.id)
-        self._collect_garbage()
+        """Also a damaged one, by its full id."""
+        if not self.holds(backup_id):
+            backup_id = self.load(backup_id).id
+        with self._lock():
+            if backup_id in self._needed():
+                raise BackupError(f"{backup_id} is needed for `onigiri undo`")
+            shutil.rmtree(self.dir / backup_id)
+            self._collect_garbage()
 
-    def prune(self, keep_auto: int = KEEP_AUTO, protect: Iterable[str] = ()) -> int:
+    def prune(self, keep_auto: int = KEEP_AUTO) -> int:
         """Delete the oldest automatic backups. Ones you made yourself are never pruned."""
-        protected = set(protect)
-        old = [b for b in self.list() if b.kind == "auto"][max(0, keep_auto):]
-        gone = [b for b in old if b.id not in protected]
-        for backup in gone:
-            shutil.rmtree(self.dir / backup.id)
+        with self._lock():
+            return self.thin_out(keep_auto)
+
+    def thin_out(self, keep_auto: int, protect: Iterable[str] = ()) -> int:
+        """prune, for a caller who holds the lock."""
+        protected = {*self._needed(), *protect}
+        gone = [b.id for b in [b for b in self.list() if b.kind == "auto"][max(0, keep_auto):] if b.id not in protected]
+        for backup_id in gone:
+            shutil.rmtree(self.dir / backup_id)
         if gone:
             self._collect_garbage()
         return len(gone)
 
+    def _half_made(self) -> list[str]:
+        """The process ended while it made or deleted these, or is still at it."""
+        return [backup_id for backup_id in self._ids() if not (self.dir / backup_id / "manifest.json").exists()]
+
+    def _drop_half_made(self) -> None:
+        for backup_id in self._half_made():
+            shutil.rmtree(self.dir / backup_id)
+
     def _collect_garbage(self) -> None:
         """Drop contents that no backup uses. If any list is unreadable, keep everything: better safe than tidy."""
+        self._drop_half_made()
         used: set[str] = set()
-        for folder in self.dir.iterdir():
-            if _ID.match(folder.name):
-                try:
-                    used |= {e.sha256 for e in self.load(folder.name).entries if e.sha256}
-                except OnigiriError:
-                    return
+        for backup_id in self._ids():
+            try:
+                used |= {e.sha256 for e in self.load(backup_id).entries if e.sha256}
+            except OnigiriError:
+                return
         for path in self.objects.glob("??/*"):
             if path.parent.name + path.name not in used:
                 path.unlink(missing_ok=True)
@@ -330,6 +502,8 @@ class Backups:
         backup = self.load(backup_id)
         if destination.is_dir():
             destination = destination / f"onigiri-backup-{backup.id}.tar.gz"
+        if destination.is_file() and not tarfile.is_tarfile(destination):
+            raise BackupError(f"{self.ctx.tilde(destination)} exists and is not a backup", "Choose another name with --to.")
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
             def add(name: str, data: bytes) -> None:
@@ -345,38 +519,65 @@ class Backups:
 
     def import_(self, source: Path) -> Backup:
         """Take in an exported backup. Only plain, named, size-checked members are read; nothing is ever 'extracted'."""
+        with self._lock():
+            fsio.private_dir(self.dir)
+            fsio.private_dir(self.objects)
+            try:
+                backup = self._read_archive(source)
+                self._save(backup)
+                return backup
+            except BaseException:
+                self._collect_garbage()  # contents that arrived before it went wrong
+                raise
+
+    def _read_archive(self, source: Path) -> Backup:
         manifest: Backup | None = None
-        objects: dict[str, bytes] = {}
-        total = 0
+        objects: dict[str, int] = {}
+        total = count = 0
         try:
-            with tarfile.open(source, "r|gz") as tar:
+            with tarfile.open(source, "r|gz", tarinfo=_Plain) as tar:
                 for member in tar:
                     sha = member.name.removeprefix("objects/")
-                    if not member.isreg() or not (member.name == "manifest.json" or (member.name != sha and _SHA.match(sha))):
+                    if member.name != "manifest.json" and (member.name == sha or not _SHA.match(sha)):
                         raise BackupError(f"{source.name} is not an Onigiri backup (unexpected {member.name!r})")
-                    total += member.size
-                    if member.size > MAX_FILE or total > MAX_TOTAL or len(objects) > MAX_FILES:
+                    count, total = count + 1, total + member.size
+                    limit = MAX_MANIFEST if member.name == "manifest.json" else MAX_FILE
+                    if member.size > limit or total > MAX_TOTAL or count > MAX_FILES + 1:
                         raise BackupError(f"{source.name} is too large to be a backup of configs")
                     handle = tar.extractfile(member)
-                    data = handle.read(MAX_FILE + 1) if handle else b""
+                    data = handle.read(limit + 1) if handle else b""
                     if member.name == "manifest.json":
                         manifest = self._parse(data)
-                    elif fsio.digest(data) != sha:
+                    elif self._store(data) != sha:
                         raise BackupError(f"{source.name} is damaged (checksum mismatch)")
                     else:
-                        objects[sha] = data
-        except (tarfile.TarError, OSError, EOFError) as error:
+                        objects[sha] = len(data)
+        except (tarfile.TarError, OSError, EOFError, TypeError, ValueError) as error:  # tarfile trips over some cut off files
             raise BackupError(f"cannot read {source}: {error}") from error
         if manifest is None:
             raise BackupError(f"{source.name} is not an Onigiri backup")
-        missing = {e.sha256 for e in manifest.entries if e.sha256} - set(objects)
+        missing = {e.sha256 for e in manifest.entries if e.sha256} - objects.keys()
         if missing:
             raise BackupError(f"{source.name} is incomplete ({len(missing)} files are missing)")
-        fsio.private_dir(self.dir)
-        fsio.private_dir(self.objects)
-        for entry in manifest.entries:
-            if entry.sha256:
-                self._store(objects[entry.sha256])
-        manifest.id, manifest.kind = self._new_id(), "imported"
-        self._save(manifest)
-        return manifest
+        return self._distrust(manifest, objects)
+
+    def _distrust(self, backup: Backup, sizes: Mapping[str, int]) -> Backup:
+        """Nothing in the list of an imported backup may do more than say which files and settings it has."""
+        def line(text: str) -> str:
+            return visible(" ".join(text.split()))[:300]
+
+        return replace(backup, id=self._new_id(), kind="imported", created=min(backup.created, time.time()), originals={},
+                       note=line(backup.note)[:200], theme=backup.theme if _SLUG.match(backup.theme) else "",
+                       skipped=[line(text) for text in backup.skipped[:200]],
+                       only=None if backup.only is None else [line(name) for name in backup.only[:200]],
+                       entries=[replace(e, size=sizes[e.sha256] if e.sha256 else 0, mode=e.mode & 0o755 | 0o600)
+                                for e in backup.entries])
+
+
+def sound_originals(raw: Any) -> dict[str, dict[str, Any]] | None:
+    """Setting -> its value before Onigiri and what Onigiri made of it. Entries of any other shape are dropped."""
+    if not isinstance(raw, dict):
+        return None
+    return {name: {"before": entry["before"], "ours": entry["ours"]} for name, entry in raw.items()
+            if isinstance(entry, dict) and isinstance(entry.get("ours"), list) and "before" in entry
+            and (entry["before"] is None or isinstance(entry["before"], str))}

@@ -15,7 +15,7 @@ from onigiri import color as c
 from onigiri.errors import TargetError
 from onigiri.stage import Stage
 from onigiri.targets import apps
-from onigiri.targets.apps import Before, json_get, json_members, json_set, palette, running, text_on, tint
+from onigiri.targets.apps import Before, json_get, json_members, json_set, palette, running, tint
 from onigiri.theme import parse
 
 CONFIGS = Path(__file__).parent / "configs"
@@ -80,12 +80,6 @@ def test_tint_keeps_text_readable_and_shows_on_black():
     assert tint("#202020", "#202020", 0.5, "#202020")  # a hopeless theme is no reason to hang
 
 
-def test_text_on_falls_back_to_black_or_white():
-    assert text_on("#e46767", "#101014") == "#101014"
-    assert c.contrast(text_on("#e46767", "#d06060"), "#e46767") >= 4.5
-
-
-# ---- editing JSON as text
 @pytest.mark.parametrize("text", [
     '{"theme": "x", "a": 1}', '{\n  "a": 1,\n  "theme": "x"\n}\n',
     '{\r\n\t"a": {"theme": [1, {"b": "}"}]},\r\n\t"theme" : "x"\r\n}',
@@ -136,7 +130,11 @@ def test_running_is_blind_in_the_sandbox_and_careful_outside(ctx):
     assert running(ctx, name) == []
     ctx.sandbox = False
     assert os.getpid() in running(ctx, name)
-    assert os.getpid() in running(ctx, name, signal.SIGINT)  # Python handles Ctrl+C
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell turns Ctrl+C off for what runs in the background
+    try:
+        assert os.getpid() in running(ctx, name, signal.SIGINT)
+    finally:
+        signal.signal(signal.SIGINT, before)
     assert os.getpid() not in running(ctx, name, signal.SIGUSR2)  # and would be ended by this one
     assert running(ctx, "no-such-program") == []
 

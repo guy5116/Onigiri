@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
+from functools import lru_cache
 
 _HEX6 = re.compile(r"#[0-9a-f]{6}\Z")
 _HEX = re.compile(r"#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\Z")
@@ -125,6 +127,7 @@ def adjust(color: str, *, lightness: float = 0.0, chroma: float = 1.0, hue: floa
     return from_oklch(L + lightness, c * chroma, h + hue)
 
 
+@lru_cache(4096)
 def luminance(color: str) -> float:
     r, g, b = (_to_linear(v) for v in rgb(color))
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
@@ -140,23 +143,44 @@ def contrast(a: str, b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def readable_on(background: str, dark: str = "#0a0a0a", light: str = "#ffffff") -> str:
-    """Whichever of the two reads better on this background."""
+def readable_on(background: str, dark: str = "#000000", light: str = "#ffffff") -> str:
+    """Whichever of the two reads better on this background. Black or white always reaches 4.5."""
     return dark if contrast(dark, background) >= contrast(light, background) else light
 
 
-def ensure_contrast(color: str, background: str, ratio: float = 4.5) -> str:
-    """The nearest colour of the same hue that is readable on the background."""
-    color = normalize(color)
-    if contrast(color, background) >= ratio:
-        return color
+def text_on(background: str, *preferred: str) -> str:
+    """The first of these colours that is readable on the background. If none is, the best one, made lighter or darker."""
+    best = max(preferred, key=lambda color: contrast(color, background))
+    return next((color for color in preferred if contrast(color, background) >= 4.5), None) or ensure_contrast(best, background)
+
+
+def _lighter_and_darker(color: str, lighter_first: bool) -> Iterator[str]:
+    """The colour itself, then ever further away from it in both directions."""
+    yield normalize(color)
     L, c, h = oklch(color)
-    best = color
-    for direction in ((1, -1) if is_dark(background) else (-1, 1)):
-        for step in range(1, 51):
-            candidate = from_oklch(L + direction * step * 0.02, c, h)
-            if contrast(candidate, background) >= ratio:
-                return candidate
-            if contrast(candidate, background) > contrast(best, background):
-                best = candidate
+    for step in range(1, 51):
+        for shift in (step * 0.02, -step * 0.02) if lighter_first else (-step * 0.02, step * 0.02):
+            if -0.02 < L + shift < 1.02:
+                yield from_oklch(L + shift, c, h)
+
+
+@lru_cache(4096)
+def ensure_contrast(color: str, background: str, ratio: float = 4.5) -> str:
+    """The nearest colour of the same hue, lighter or darker, that is readable on the background."""
+    best = normalize(color)
+    for candidate in _lighter_and_darker(color, is_dark(background)):
+        if contrast(candidate, background) >= ratio:
+            return candidate
+        best = max(best, candidate, key=lambda one: contrast(one, background))
     return best
+
+
+@lru_cache(4096)
+def fit(color: str, *grounds: str, ratio: float = 4.5) -> str:
+    """The nearest colour that is readable on all of these. If they are too different for that, the first ones count."""
+    while len(grounds) > 1:
+        for candidate in _lighter_and_darker(color, is_dark(grounds[0])):
+            if all(contrast(candidate, ground) >= ratio for ground in grounds):
+                return candidate
+        grounds = grounds[:-1]
+    return ensure_contrast(color, *grounds, ratio)

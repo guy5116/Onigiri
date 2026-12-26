@@ -20,6 +20,9 @@ Rules that hold everywhere:
 
 - **A setting that is missing is left alone.** Onigiri does not touch the font of your terminal unless the theme names one.
 - **Colours that are missing are derived** from the ones above them, and kept readable on their background.
+- **Colours that you set are used as you wrote them.** Where an app puts one on another surface, it may be a little lighter or
+  darker there. If you change the accent or a background with `onigiri set` or in the window, and text that you chose for the
+  old one can no longer be read, that text colour is derived again.
 - Values are checked. A theme cannot put arbitrary lines into a config file.
 - `skip = ["btop", "neovim"]` at the top of the file keeps a theme away from these apps (`onigiri targets` lists the names).
 
@@ -177,7 +180,7 @@ When you import a theme from somebody else, hotkeys that start programs are left
 | `position` | Position. Which edge of the screen the bar sits on. | `top`, `bottom`, `left`, `right` | left alone |
 | `thickness` | Thickness | whole number, 16 to 120 px | left alone |
 | `opacity` | Opacity. 1 is solid, 0 shows only the icons and text. | number, 0 to 1 | left alone |
-| `radius` | Corner radius | whole number, 0 to 60 px | left alone |
+| `radius` | Round corners | whole number, 0 to 60 px | left alone |
 | `margin` | Distance from the edge. Above 0 the bar floats. | whole number, 0 to 100 px | left alone |
 | `inset` | Space at both ends. 0 makes the bar as long as the screen. | whole number, 0 to 1500 px | left alone |
 | `border_width` | Border. In the theme's border colour. 0 for none. | number, 0 to 6 px | left alone |
@@ -193,7 +196,7 @@ When you import a theme from somebody else, hotkeys that start programs are left
 
 | Setting | What it is | Values | If missing |
 | --- | --- | --- | --- |
-| `radius` | Corner radius. How round notifications are. | whole number, 0 to 40 px | left alone |
+| `radius` | Round corners. How round notifications are. | whole number, 0 to 40 px | left alone |
 | `border_width` | Border width | whole number, 0 to 12 px | left alone |
 
 ### Shell prompt: `[prompt]`
@@ -219,7 +222,7 @@ When you import a theme from somebody else, hotkeys that start programs are left
 | --- | --- | --- | --- |
 | `label` | Labels. Names in front of the values. | colour | derived |
 | `logo` | Logo. Works together with your own ~/.config/fetch/logo.txt. | colour | derived |
-| `logo_shade` | Darker part of the logo. Likewise. | colour | derived |
+| `logo_shade` | Darker part of the logo | colour | derived |
 | `speed` | Speed. 1 is normal, 0 stands still. | number, 0 to 10 | left alone |
 | `spin` | Spins around | `x`, `y`, `xy` | left alone |
 | `shading` | Drawn with. ascii: letters and signs. blocks and sextants are finer. | `ascii`, `blocks`, `sextants` | left alone |

@@ -8,6 +8,7 @@ running desktop, and desktop settings are kept in memory instead.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -71,7 +72,7 @@ class Runner:
 
 def _xdg(name: str, home: Path, fallback: str) -> Path:
     value = os.environ.get(name, "")
-    return Path(value) if value.startswith("/") else home / fallback
+    return Path(os.path.normpath(value)) if value.startswith("/") else home / fallback
 
 
 @dataclass
@@ -87,7 +88,7 @@ class Ctx:
 
     @classmethod
     def from_env(cls) -> Ctx:
-        home = Path(os.environ.get("HOME") or os.path.expanduser("~"))
+        home = Path(os.path.normpath(os.environ.get("HOME") or os.path.expanduser("~")))
         if not home.is_absolute():
             raise OnigiriError("HOME is not set to an absolute path")
         if os.geteuid() == 0 and not os.environ.get("ONIGIRI_ALLOW_ROOT"):
@@ -126,13 +127,14 @@ class Ctx:
     @property
     def claude(self) -> Path:
         value = os.environ.get("CLAUDE_CONFIG_DIR", "")
-        return Path(value) if value.startswith("/") and not self.sandbox else self.home / ".claude"
+        return Path(os.path.normpath(value)) if value.startswith("/") and not self.sandbox else self.home / ".claude"
 
     def has(self, *programs: str) -> bool:
         return any(self.runner.which(p) for p in programs)
 
     def tilde(self, path: str | os.PathLike) -> str:
-        """For showing to people: ~/.config/kitty/kitty.conf"""
+        """For showing to people: ~/.config/kitty/kitty.conf. Always one line: a line break in a name could pass for our words."""
         text = os.fspath(path)
         home = os.fspath(self.home)
-        return "~" + text[len(home):] if text == home or text.startswith(home + "/") else text
+        text = "~" + text[len(home):] if text == home or text.startswith(home + "/") else text
+        return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda odd: ascii(odd[0])[1:-1], text)

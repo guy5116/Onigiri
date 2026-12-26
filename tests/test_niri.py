@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from onigiri import color as c
 from onigiri import kdl
 from onigiri.errors import OnigiriError
 from onigiri.keys import KeyStore
@@ -91,6 +92,13 @@ def test_gradient(ctx, realistic):
     layout = own(render(ctx, themed('[niri]\nborder_active2="#00f"\n')))["layout"]
     for name in ("border", "focus-ring"):
         assert 'active-gradient from="#e46767" to="#0000ff" angle=45' in lines(layout.child(name))
+
+
+@pytest.mark.parametrize("accent", ["#e46767", "#ffe100", "#ffffff", "#000000"])
+def test_titles_can_be_read_when_switching_windows(ctx, realistic, accent):
+    """niri writes them in white on the highlight."""
+    for line in lines(own(render(ctx, themed(accent=accent)))["recent-windows"].child("highlight")):
+        assert c.contrast(line.split('"')[1], "#ffffff") >= 4.5, line
 
 
 def test_your_own_window_rules_stay_special(ctx, realistic):
@@ -197,6 +205,36 @@ def test_symlinked_config(ctx, folder, home):
     stage = render(ctx, themed())
     assert {c.path for c in stage.file_changes()} == {folder / "config.kdl", folder / "onigiri.kdl"}
     assert complaints(themed(), stage) == []
+
+
+def test_windows_that_your_rule_leaves_out_get_the_setting(ctx, folder):
+    """A rule for all but one window of an app: neither that rule nor a plain exclude would reach the one."""
+    (folder / "config.kdl").write_text("""
+window-rule { match app-id="firefox"; exclude title="Picture"; geometry-corner-radius 0; opacity 0.9; }
+window-rule { match app-id="mpv"; geometry-corner-radius 3; }
+""")
+    found = own(render(ctx, themed("[niri]\ncorner_radius=8\ninactive_opacity=0.8\n")))["window-rule"]
+    radius = [lines(rule)[:-1] for rule in found if rule.child("geometry-corner-radius")]
+    assert radius == [['exclude app-id="firefox"', 'exclude app-id="mpv"'],
+                      ['match app-id="firefox" title="Picture"', 'exclude app-id="mpv"']]
+    faded = [lines(rule)[:-2] for rule in found if rule.child("opacity")]
+    assert faded == [["match is-active=false", 'exclude app-id="firefox"'],
+                     ['match app-id="firefox" title="Picture" is-active=false']]
+
+
+def test_the_include_of_noctalia_stays_above(ctx, folder):
+    """Noctalia adds its own at the end, and the last one wins."""
+    config = folder / "config.kdl"
+    config.write_text("prefer-no-csd\n")
+    apply(ctx, themed())
+    config.write_text(config.read_text() + '\ninclude "noctalia.kdl"\n')
+    apply(ctx, themed())
+    text = config.read_text()
+    assert 0 < text.index('include "noctalia.kdl"') < text.index("onigiri.kdl")
+    stage = Stage(ctx)
+    target.eject(stage)
+    write(stage)
+    assert config.read_text().split() == ["prefer-no-csd", "include", '"noctalia.kdl"']
 
 
 def test_an_include_you_wrote_yourself_is_respected(ctx, folder):

@@ -20,14 +20,19 @@ from onigiri import color as c
 from onigiri.ctx import Ctx
 from onigiri.errors import TargetError
 from onigiri.stage import FileChange, SettingChange, Stage
+from onigiri.targets import noctalia
 from onigiri.targets.base import HEADER, Sources, Target
+from onigiri.targets.terminals import stay_below
 from onigiri.theme import Theme
 
 
 # ---- colours
+_WEAKER = 0.8  # of the contrast of a text may be left on a tinted ground
+
+
 def tint(base: str, color: str, amount: float, *texts: str, ratio: float = 4.5) -> str:
     """The base with a hint of a colour, weak enough that these texts stay readable on it."""
-    wanted = [(text, min(ratio, 0.8 * c.contrast(text, base))) for text in texts]
+    wanted = [(text, min(ratio, _WEAKER * c.contrast(text, base))) for text in texts]
     start = c.adjust(base, lightness=max(0.0, 0.13 - c.oklch(base)[0]))  # a hint on top of pure black would stay invisible
     while amount > 0.02:
         mixed = c.mix(start, color, amount)
@@ -38,31 +43,25 @@ def tint(base: str, color: str, amount: float, *texts: str, ratio: float = 4.5) 
 
 
 def palette(theme: Theme) -> SimpleNamespace:
-    """The theme's colours for programs that live inside the terminal, all readable on the terminal's background."""
-    bg, fg = theme["terminal.background"], theme["terminal.foreground"]
+    """The theme's colours for programs that live inside the terminal.
 
-    def on(key: str, ratio: float = 4.0) -> str:
-        return c.ensure_contrast(theme[key], bg, ratio)
+    `fg` is for text on `bg`. `text` is the same for surfaces and tinted grounds: with a pale text colour, a little stronger.
+    The others can be read on `bg` and on `surface`; on anything else they have to be made to fit.
+    """
+    bg, fg = theme["terminal.background"], theme["terminal.foreground"]
+    text = c.ensure_contrast(fg, bg, 4.5 / _WEAKER)
 
     def step(key: str, amount: float) -> str:  # a terminal with its own background needs its own surfaces
-        return tint(bg, theme[key], 1, fg) if bg == theme["colors.background"] else c.mix(bg, fg, amount)
+        return tint(bg, *((theme[key], 1) if bg == theme["colors.background"] else (fg, amount)), text)
 
-    p = SimpleNamespace(bg=bg, fg=fg, surface=step("colors.surface", 0.06), overlay=step("colors.overlay", 0.12),
-                        border=step("colors.border", 0.24), muted=on("colors.muted", 3), subtext=on("colors.subtext"),
-                        accent=on("colors.accent"), secondary=on("colors.secondary"), success=on("colors.success"),
-                        warning=on("colors.warning"), error=on("colors.error"), info=on("colors.info"))
+    p = SimpleNamespace(bg=bg, fg=fg, text=text, surface=step("colors.surface", 0.06), overlay=step("colors.overlay", 0.12),
+                        border=step("colors.border", 0.24))
+    for name in ("muted", "subtext", "accent", "secondary", "success", "warning", "error", "info"):
+        setattr(p, name, theme.readable(f"colors.{name}", bg, p.surface))
     for i, name in enumerate(("red", "green", "yellow", "blue", "magenta", "cyan"), 1):
-        setattr(p, name, on(f"terminal.color{i}"))
-    p.on_accent = text_on(p.accent, theme["colors.accent_text"], bg, fg)
+        setattr(p, name, theme.readable(f"terminal.color{i}", bg, p.surface))
+    p.on_accent = c.text_on(p.accent, theme["colors.accent_text"], bg, fg)
     return p
-
-
-def text_on(background: str, *preferred: str) -> str:
-    """The first of these colours that is readable on the background, else black or white."""
-    for color in preferred:
-        if c.contrast(color, background) >= 4.5:
-            return color
-    return c.readable_on(background)
 
 
 # ---- running programs
@@ -216,12 +215,15 @@ class App(Target):
 
     section = "apps"
     command = ""
+    one_theme = False  # its config picks a single theme, so a template of Noctalia and ours would take turns
 
     def folder(self, ctx: Ctx) -> Path:
         return ctx.config / self.id
 
     def detect(self, ctx: Ctx) -> str | None:
-        return None if ctx.has(self.command or self.id) else f"{self.name} is not installed"
+        if not ctx.has(self.command or self.id):
+            return f"{self.name} is not installed"
+        return noctalia.does_itself(ctx, self.id, self.name) if self.one_theme else None
 
 
 class NamedTheme(App):
@@ -276,6 +278,7 @@ class Btop(NamedTheme):
     id = "btop"
     name = "btop"
     summary = "Colours of the boxes, graphs and process list."
+    one_theme = True
     config = "btop.conf"
     own = "themes/onigiri.theme"
     line = re.compile(r'^[ \t]*color_theme[ \t]*=[ \t]*("[^"\n]*"|[^\s"]+)', re.M)
@@ -360,15 +363,15 @@ class Zellij(NamedTheme):
 
         def part(name: str, base: str, background: str, emphasis: Iterable[str] = hints) -> str:
             lines = [f"base {json.dumps(base)}", f"background {json.dumps(background)}"]
-            lines += [f'emphasis_{i} "{c.ensure_contrast(color, background, 3)}"' for i, color in enumerate(emphasis)]
+            lines += [f'emphasis_{i} "{c.ensure_contrast(color, background)}"' for i, color in enumerate(emphasis)]
             return f"        {name} {{\n" + "".join(f"            {line}\n" for line in lines) + "        }\n"
 
-        selected = tint(p.bg, p.fg, 0.18, p.fg)
-        parts = [part("text_unselected", p.fg, p.bg), part("text_selected", p.fg, selected),
-                 part("ribbon_unselected", p.fg, p.overlay), part("ribbon_selected", p.on_accent, p.accent),
+        selected = tint(p.bg, p.fg, 0.18, p.text)
+        parts = [part("text_unselected", p.fg, p.bg), part("text_selected", p.text, selected),
+                 part("ribbon_unselected", p.text, p.overlay), part("ribbon_selected", p.on_accent, p.accent),
                  part("table_title", p.accent, p.bg), part("table_cell_unselected", p.fg, p.bg),
-                 part("table_cell_selected", p.fg, selected), part("list_unselected", p.fg, p.bg),
-                 part("list_selected", p.fg, selected), part("frame_unselected", p.border, p.bg),
+                 part("table_cell_selected", p.text, selected), part("list_unselected", p.fg, p.bg),
+                 part("list_selected", p.text, selected), part("frame_unselected", p.muted, p.bg),
                  part("frame_selected", p.accent, p.bg), part("frame_highlight", p.warning, p.bg),
                  part("exit_code_success", p.success, p.bg), part("exit_code_error", p.error, p.bg)]
         people = (p.accent, p.blue, p.green, p.yellow, p.magenta, p.cyan, p.red, p.secondary, p.info, p.warning)
@@ -381,6 +384,7 @@ class Cava(App):
     id = "cava"
     name = "cava"
     summary = "The colours of the bars, quiet to loud."
+    one_theme = True
 
     def render(self, theme: Theme, stage: Stage) -> None:
         p, path = palette(theme), self.folder(stage.ctx) / "config"
@@ -413,6 +417,7 @@ class Yazi(App):
     name = "Yazi"
     summary = "A flavor for the file manager."
     restart = "Open Yazi windows keep the old colours until you reopen them."
+    one_theme = True
 
     _TABLE = re.compile(r"^[ \t]*\[[ \t]*flavor[ \t]*\][^\n]*\n?", re.M)
     _NEXT = re.compile(r"^[ \t]*\[", re.M)
@@ -494,13 +499,13 @@ class Yazi(App):
         p = palette(theme)
 
         def pill(color: str) -> str:
-            return f'{{ fg = "{text_on(color, p.bg, p.fg)}", bg = "{color}", bold = true }}'
+            return f'{{ fg = "{c.text_on(color, p.bg, p.fg)}", bg = "{color}", bold = true }}'
 
         def alt(color: str) -> str:
-            return f'{{ fg = "{c.ensure_contrast(color, p.overlay, 3)}", bg = "{p.overlay}" }}'
+            return f'{{ fg = "{c.ensure_contrast(color, p.overlay)}", bg = "{p.overlay}" }}'
 
-        hovered = tint(p.bg, p.fg, 0.16, p.fg)
-        orphan = tint(p.bg, p.error, 0.45, p.fg)
+        hovered = tint(p.bg, p.fg, 0.16, p.text)
+        orphan = tint(p.bg, p.error, 0.45, p.text)
         archives = "zip,rar,7z*,tar,gzip,xz,zstd,bzip*,lzma,compress,archive,cpio,arj,xar,ms-cab*"
         return f"""# {HEADER}
 # No background is set, so the terminal's own shows through.
@@ -526,7 +531,7 @@ border_style = {{ fg = "{p.border}" }}
 
 [tabs]
 active   = {pill(p.accent)}
-inactive = {{ fg = "{p.fg}", bg = "{p.overlay}" }}
+inactive = {{ fg = "{p.text}", bg = "{p.overlay}" }}
 
 [mode]
 normal_main = {pill(p.accent)}
@@ -537,8 +542,8 @@ unset_main  = {pill(p.warning)}
 unset_alt   = {alt(p.warning)}
 
 [indicator]
-parent  = {{ fg = "{p.fg}", bg = "{p.overlay}" }}
-current = {{ fg = "{p.fg}", bg = "{hovered}", bold = true }}
+parent  = {{ fg = "{p.text}", bg = "{p.overlay}" }}
+current = {{ fg = "{p.text}", bg = "{hovered}", bold = true }}
 preview = {{ underline = true }}
 
 [status]
@@ -548,7 +553,7 @@ perm_read  = {{ fg = "{p.warning}" }}
 perm_write = {{ fg = "{p.error}" }}
 perm_exec  = {{ fg = "{p.success}" }}
 
-progress_label  = {{ fg = "{p.fg}", bold = true }}
+progress_label  = {{ fg = "{c.fit(p.text, p.surface, p.border)}", bold = true }}
 progress_normal = {{ fg = "{p.border}", bg = "{p.surface}" }}
 progress_error  = {{ fg = "{p.error}", bg = "{p.surface}" }}
 
@@ -602,7 +607,7 @@ hovered = {{ fg = "{p.accent}", bold = true, underline = true }}
 border  = {{ fg = "{p.border}" }}
 chord   = {{ fg = "{p.accent}", bold = true }}
 action  = {{ fg = "{p.subtext}" }}
-hovered = {{ bg = "{p.overlay}", bold = true }}
+hovered = {{ fg = "{p.text}", bg = "{p.overlay}", bold = true }}
 
 [filetype]
 rules = [
@@ -613,10 +618,10 @@ rules = [
 	{{ mime = "**/application/{{pdf,doc,rtf}}", fg = "{p.secondary}" }},
 	# Not there (yet), broken links, programs
 	{{ mime = "vfs/{{absent,stale}}", fg = "{p.muted}" }},
-	{{ url = "*", is = "orphan", fg = "{p.fg}", bg = "{orphan}" }},
+	{{ url = "*", is = "orphan", fg = "{p.text}", bg = "{orphan}" }},
 	{{ url = "*", is = "exec", fg = "{p.success}" }},
-	{{ url = "*", is = "dummy", fg = "{p.fg}", bg = "{orphan}" }},
-	{{ url = "*/", is = "dummy", fg = "{p.fg}", bg = "{orphan}" }},
+	{{ url = "*", is = "dummy", fg = "{p.text}", bg = "{orphan}" }},
+	{{ url = "*/", is = "dummy", fg = "{p.text}", bg = "{orphan}" }},
 	# Folders, everything else
 	{{ url = "*/", fg = "{p.accent}", bold = true }},
 	{{ url = "*", fg = "{p.fg}" }},
@@ -629,6 +634,7 @@ class Micro(App):
     name = "micro"
     summary = "Editor colours and syntax highlighting."
     restart = "Open micro windows keep the old colours until you reopen them."
+    one_theme = True
 
     def render(self, theme: Theme, stage: Stage) -> None:
         folder = self.folder(stage.ctx)
@@ -670,8 +676,8 @@ class Micro(App):
 
     def _scheme(self, theme: Theme) -> str:
         p = palette(theme)
-        line, column = tint(p.bg, p.fg, 0.07, p.fg), tint(p.bg, p.fg, 0.04, p.fg)
-        found = tint(p.bg, p.accent, 0.35, p.fg)
+        line, column = tint(p.bg, p.fg, 0.07, p.text), tint(p.bg, p.fg, 0.04, p.text)
+        found = tint(p.bg, p.accent, 0.35, p.text)
         return f"""# {HEADER}
 # `default` has no background, so the terminal's own shows through.
 
@@ -703,22 +709,22 @@ color-link todo "bold {p.on_accent},{p.accent}"
 # Around the text
 color-link selection "{theme['terminal.selection_fg']},{theme['terminal.selection_bg']}"
 color-link statusline "{p.on_accent},{p.accent}"
-color-link statusline.inactive "{p.fg},{p.overlay}"
-color-link statusline.suggestions "{p.fg},{p.overlay}"
-color-link tabbar "{p.fg},{p.surface}"
+color-link statusline.inactive "{p.text},{p.overlay}"
+color-link statusline.suggestions "{p.text},{p.overlay}"
+color-link tabbar "{p.text},{p.surface}"
 color-link tabbar.active "bold {p.on_accent},{p.accent}"
 color-link divider "{p.border}"
 color-link scrollbar "{p.border}"
 color-link message "{p.fg}"
-color-link error-message "bold {text_on(p.error, p.bg, p.fg)},{p.error}"
+color-link error-message "bold {c.text_on(p.error, p.bg, p.fg)},{p.error}"
 
 color-link line-number "{p.muted}"
 color-link current-line-number "bold {p.accent}"
 color-link cursor-line "{line}"
 color-link color-column "{column}"
 color-link indent-char "{p.border}"
-color-link match-brace "bold {p.accent},{p.overlay}"
-color-link hlsearch "{p.fg},{found}"
+color-link match-brace "bold {c.ensure_contrast(p.accent, p.overlay)},{p.overlay}"
+color-link hlsearch "{p.text},{found}"
 color-link tab-error "{p.error}"
 color-link trailingws "{p.error}"
 
@@ -768,10 +774,11 @@ end
 
     def _scheme(self, theme: Theme) -> str:
         p = palette(theme)
-        roles = {**vars(p), "sel": tint(p.bg, p.fg, 0.2, p.fg), "line": tint(p.bg, p.fg, 0.06, p.fg),
-                 "search": tint(p.bg, p.accent, 0.35, p.fg), "word": tint(p.bg, p.info, 0.25, p.fg),
-                 "add": tint(p.bg, p.success, 0.18, p.fg), "change": tint(p.bg, p.info, 0.15, p.fg),
-                 "change_word": tint(p.bg, p.info, 0.35, p.fg), "delete": tint(p.bg, p.error, 0.18, p.fg)}
+        sel, delete = tint(p.bg, p.fg, 0.2, p.text), tint(p.bg, p.error, 0.18, p.text)
+        roles = {**vars(p), "sel": sel, "accent_on_sel": c.ensure_contrast(p.accent, sel), "line": tint(p.bg, p.fg, 0.06, p.text),
+                 "search": tint(p.bg, p.accent, 0.35, p.text), "word": tint(p.bg, p.info, 0.25, p.text),
+                 "add": tint(p.bg, p.success, 0.18, p.text), "change": tint(p.bg, p.info, 0.15, p.text),
+                 "change_word": tint(p.bg, p.info, 0.35, p.text), "delete": delete, "deleted": c.ensure_contrast(p.error, delete)}
         colors = "\n".join(f'  {name} = "{color}",' for name, color in roles.items())
         terminal = ", ".join(f'"{color}"' for color in theme.ansi)
         return (_NEOVIM.replace("@HEADER@", HEADER).replace("@MODE@", theme.mode)
@@ -797,7 +804,7 @@ local groups = {
   -- Editor
   Normal = { fg = c.fg, bg = none },
   NormalNC = { fg = c.fg, bg = none },
-  NormalFloat = { fg = c.fg, bg = c.surface },
+  NormalFloat = { fg = c.text, bg = c.surface },
   FloatBorder = { fg = c.border, bg = c.surface },
   FloatTitle = { fg = c.accent, bg = c.surface, bold = true },
   FloatFooter = { fg = c.muted, bg = c.surface },
@@ -817,18 +824,18 @@ local groups = {
   SpecialKey = { fg = c.muted },
   Conceal = { fg = c.muted },
   Visual = { bg = c.sel },
-  Search = { fg = c.fg, bg = c.search },
+  Search = { fg = c.text, bg = c.search },
   CurSearch = { fg = c.on_accent, bg = c.accent, bold = true },
   IncSearch = { link = "CurSearch" },
   Substitute = { link = "CurSearch" },
-  MatchParen = { fg = c.accent, bg = c.sel, bold = true },
-  Pmenu = { fg = c.fg, bg = c.surface },
-  PmenuSel = { fg = c.fg, bg = c.sel, bold = true },
+  MatchParen = { fg = c.accent_on_sel, bg = c.sel, bold = true },
+  Pmenu = { fg = c.text, bg = c.surface },
+  PmenuSel = { fg = c.text, bg = c.sel, bold = true },
   PmenuSbar = { bg = c.surface },
   PmenuThumb = { bg = c.border },
   PmenuMatch = { fg = c.accent, bold = true },
-  PmenuMatchSel = { fg = c.accent, bold = true },
-  StatusLine = { fg = c.fg, bg = c.surface },
+  PmenuMatchSel = { fg = c.accent_on_sel, bold = true },
+  StatusLine = { fg = c.text, bg = c.surface },
   StatusLineNC = { fg = c.subtext, bg = c.surface },
   TabLine = { fg = c.subtext, bg = c.surface },
   TabLineFill = { bg = none },
@@ -851,8 +858,8 @@ local groups = {
   -- Changes
   DiffAdd = { bg = c.add },
   DiffChange = { bg = c.change },
-  DiffDelete = { fg = c.error, bg = c.delete },
-  DiffText = { bg = c.change_word },
+  DiffDelete = { fg = c.deleted, bg = c.delete },
+  DiffText = { fg = c.text, bg = c.change_word },
   Added = { fg = c.success },
   Changed = { fg = c.info },
   Removed = { fg = c.error },
@@ -1052,11 +1059,11 @@ class Tmux(App):
 # -q: older versions of tmux skip what they do not know.
 
 # Status bar
-set -gq status-style "fg={p.fg},bg={p.surface}"
-set -gq window-status-style "fg={p.fg},bg={p.surface}"
+set -gq status-style "fg={p.text},bg={p.surface}"
+set -gq window-status-style "fg={p.text},bg={p.surface}"
 set -gq window-status-current-style "fg={p.on_accent},bg={p.accent},bold"
-set -gq window-status-activity-style "fg={c.ensure_contrast(p.warning, p.surface)},bg={p.surface}"
-set -gq window-status-bell-style "fg={c.ensure_contrast(p.error, p.surface)},bg={p.surface},bold"
+set -gq window-status-activity-style "fg={p.warning},bg={p.surface}"
+set -gq window-status-bell-style "fg={p.error},bg={p.surface},bold"
 
 # Panes
 set -gq pane-border-style "fg={p.border}"
@@ -1066,17 +1073,19 @@ set -gq display-panes-active-colour "{p.accent}"
 set -gq clock-mode-colour "{p.accent}"
 
 # Messages, menus, selected and found text
-set -gq message-style "fg={p.fg},bg={p.overlay}"
-set -gq message-command-style "fg={p.fg},bg={p.overlay}"
-set -gq menu-style "fg={p.fg},bg={p.surface}"
+set -gq message-style "fg={p.text},bg={p.overlay}"
+set -gq message-command-style "fg={p.text},bg={p.overlay}"
+set -gq menu-style "fg={p.text},bg={p.surface}"
 set -gq menu-selected-style "fg={p.on_accent},bg={p.accent}"
 set -gq menu-border-style "fg={p.border},bg={p.surface}"
 set -gq popup-border-style "fg={p.border}"
 set -gq mode-style "fg={theme['terminal.selection_fg']},bg={theme['terminal.selection_bg']}"
-set -gq copy-mode-match-style "fg={p.fg},bg={tint(p.bg, p.accent, 0.35, p.fg)}"
+set -gq copy-mode-match-style "fg={p.text},bg={tint(p.bg, p.accent, 0.35, p.text)}"
 set -gq copy-mode-current-match-style "fg={p.on_accent},bg={p.accent}"
 """)
-        stage.set_block(self._config(stage.ctx, stage), "colors", f'source-file -q "{stage.ctx.tilde(own)}"', comment="#")
+        config = self._config(stage.ctx, stage)
+        stay_below(stage, config, "colors", r"^source-file .*/themes/noctalia\.conf")
+        stage.set_block(config, "colors", f'source-file -q "{stage.ctx.tilde(own)}"', comment="#")
 
     def reload(self, ctx: Ctx, files: Sequence[FileChange], settings: Sequence[SettingChange]) -> list[str]:
         if not running(ctx, "tmux"):
@@ -1102,6 +1111,7 @@ class Bat(App):
     id = "bat"
     name = "bat"
     summary = "Highlights code with the terminal's own colours."
+    one_theme = True
 
     def render(self, theme: Theme, stage: Stage) -> None:
         stage.set_block(self.folder(stage.ctx) / "config", "colors", '--theme="ansi"', comment="#")
@@ -1123,28 +1133,29 @@ class Zathura(App):
         folder, bg, fg = self.folder(stage.ctx), theme["colors.background"], theme["colors.text"]
         accent, on_accent = theme["colors.accent"], theme["colors.accent_text"]
         surface = tint(bg, theme["colors.surface"], 1, fg)
+        text = theme.readable("colors.text", surface)
 
         def see_through(color: str) -> str:
             return "rgba({},{},{},0.4)".format(*c.rgb(color))
 
         def bar(name: str, color: str) -> str:
-            return f'set {name}-bg "{color}"\nset {name}-fg "{text_on(color, bg, fg)}"'
+            return f'set {name}-bg "{color}"\nset {name}-fg "{c.text_on(color, bg, fg)}"'
 
         stage.write(folder / "onigiri", f"""# {HEADER}
 
 set default-bg "{bg}"
 set default-fg "{fg}"
 set statusbar-bg "{surface}"
-set statusbar-fg "{fg}"
+set statusbar-fg "{text}"
 set inputbar-bg "{surface}"
-set inputbar-fg "{fg}"
+set inputbar-fg "{text}"
 
 {bar("notification", surface)}
 {bar("notification-error", theme["colors.error"])}
 {bar("notification-warning", theme["colors.warning"])}
 
 set completion-bg "{surface}"
-set completion-fg "{fg}"
+set completion-fg "{text}"
 set completion-group-bg "{bg}"
 set completion-group-fg "{fg}"
 set completion-highlight-bg "{accent}"

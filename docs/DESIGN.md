@@ -13,6 +13,7 @@ This page is the contract between the parts. Read it before changing any of them
 4. **Your files stay yours.** Onigiri writes its own files and hooks them in with one marked include. Where an app has no
    includes, single values are changed in place, and the old ones kept in `~/.config/onigiri/before/<target>.json`. Desktop settings
    (gsettings, Noctalia, Tide) go back to what they were as soon as a theme has no opinion about them, see `Engine._give_back`.
+   Apps that Noctalia colours with its own templates are left to it, see `noctalia.does_itself`.
 5. **None means "leave alone".** A colour palette never changes your font, gaps, or hotkeys by accident.
 6. **Themes are data, never code.** Values are checked against narrow types before they reach a config. Hotkeys are the one
    place where a theme could start programs, so they are stripped on import unless you allow them.
@@ -25,7 +26,8 @@ This page is the contract between the parts. Read it before changing any of them
 | --- | --- |
 | `color.py` | colour maths (OKLab mixing, contrast) |
 | `schema.py` | `Field`: every setting, described once; CLI, GUI and docs are generated from it |
-| `theme.py` | `Theme` (`theme.get("colors.accent")`), `Library` |
+| `theme.py` | `Theme` (`theme.get("colors.accent")`), `Library`, and `READ_ON`: which text has to be readable on what |
+| `tomltext.py` | changes values in a theme.toml in place, so that your comments and order stay |
 | `ctx.py` | `Ctx` (paths) and `Runner` (starts programs; the sandbox lives here) |
 | `desktop.py` | settings that are not files: gsettings, Tide's fish variables, Noctalia |
 | `stage.py` | staging area, marked blocks, diffs |
@@ -44,6 +46,35 @@ run that way, with a throwaway HOME. **Never run `onigiri apply` without the san
 not protect the running session, because gsettings, Noctalia and kitty are reached through sockets and signals.
 
 ## Contracts between modules
+
+### desktop.py
+
+A `Provider` reads and sets values that are not files. The engine relies on this:
+
+- `get` answers None for a value that is not set, and raises `OnigiriError` if the program gives no answer. The two must never be
+  mixed up: taking silence for "not set" would delete somebody's setting on the way back.
+- `installed` means that the program is there, `available` that it answers now.
+- `set` does all or raises, and returns remarks for the person. `harmless` says whether a value from an imported backup may be set.
+
+### engine.py and backup.py
+
+Undo, restore and eject do as much as they can. What could not be put back, because a program is silent or a file is write-protected,
+is in `Outcome.left`. The step stays in the history until it is done, and `Engine.traces` tells whether anything of a theme is still
+in the configs.
+
+`~/.local/state/onigiri/state.json` holds:
+
+| Key | |
+| --- | --- |
+| `theme` | the theme in use |
+| `look` | what it said when it was applied as a whole (`Theme.look`), so that later edits are noticed. Empty if nobody knows |
+| `history` | the steps that undo can take back: the backup from before, checksums of the files after, the settings it set |
+| `originals` | per setting: the value from before Onigiri, and the values that Onigiri has set |
+| `baseline`, `last_change` | the backup from before Onigiri, and the one of the last change |
+
+Backups leave out `backup.EXCLUDE` (caches and the like) and every name that `backup.secret` takes for passwords, keys, tokens or a
+history. Your own backups may go back to wherever they came from. Those from elsewhere are only written to places that a target
+names in `sources()`, and files in them that can start programs are listed first.
 
 ### keys.py
 

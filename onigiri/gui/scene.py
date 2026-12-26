@@ -146,14 +146,20 @@ def arrange(look: Look, width: float, height: float, *, card: bool = False) -> P
         terminal = Box(inner.x, inner.y, first, inner.h)
         files = Box(inner.x + first + gap, inner.y, column - first - gap, inner.h * 0.64)
     return Places(zoom, bar, work, terminal.inset(line), files.inset(line), beyond, _launcher(look, work, files, zoom, tall),
-                  None if card else _note(work, zoom, gap, tall), upright)
+                  None if card else _note(work, zoom, gap), upright)
+
+
+APPS = (("Rice cooker", "accent"), ("Writer", "info"), ("Terminal", "secondary"), ("Print", "success"), ("Drive", "warning"),
+        ("Prism", "error"), ("Risotto", "info"), ("Brick", "secondary"))
 
 
 def _launcher(look: Look, work: Box, files: Box, zoom: float, tall: bool) -> Box:
     share = look["launcher.width"] / 600
     width = min(work.w * 0.82, max(110 * zoom, (300 if tall else 250) * zoom * share))
-    rows = min(look["launcher.lines"], 5 if tall else 4)
-    height = min(work.h * (0.5 if tall else 0.78), (52 + 34 * rows) * zoom if look["launcher.layout"] == "list" else 190 * zoom)
+    limit = work.h * (0.5 if tall else 0.78)
+    most = len(APPS) if look.theme.get("launcher.lines") else 5 if tall else 4  # what somebody has set is worth the room
+    rows = max(1, min(look["launcher.lines"], most, int((limit / zoom - 52) / 34)))
+    height = min(limit, (52 + 34 * rows) * zoom if look["launcher.layout"] == "list" else 190 * zoom)
     position, away = look.theme.get("launcher.position"), 14 * zoom
     middle_x, middle_y = work.x + (work.w - width) / 2, work.y + (work.h - height) / 2
     if position is None:  # out of the way of the terminal
@@ -165,7 +171,7 @@ def _launcher(look: Look, work: Box, files: Box, zoom: float, tall: bool) -> Box
     return Box(*spots[position], width, height)
 
 
-def _note(work: Box, zoom: float, gap: float, tall: bool) -> Box:
+def _note(work: Box, zoom: float, gap: float) -> Box:
     width, height = min(work.w * 0.6, 236 * zoom), 58 * zoom
     away = gap + 10 * zoom
     return Box(work.x + work.w - width - away, work.y + away, width, height)
@@ -246,6 +252,8 @@ def terminal_lines(look: Look, columns: int, rows: int, content: str) -> list[li
     gap: list[list[Any]] = [[]] if look.theme.get("prompt.newline") else []
     fetch = [*_prompt(look, "fastfetch", columns), *_fetch(look), *gap]
     work = [*_prompt(look, "ls", columns), *_listing(look), *gap, *_prompt(look, "git diff", columns), *_diff(look), *gap]
+    if content == "claude":
+        work = [*_prompt(look, "claude", columns), *_claude(look), *gap]
     colors: list[list[Any]] = [[("colours", "", "", False)], [("colours", "", "", True)]]
     last = _prompt(look, "", columns)
     if len(fetch) + len(work) + len(colors) + len(last) <= rows:
@@ -268,6 +276,15 @@ def _diff(look: Look) -> list[list[Run]]:
     section, name = key.split(".")
     return [[(f"@@ {section} @@", look.ansi[6], "", False)], [(f"-{name} = {_shown(before)}", look.ansi[1], "", False)],
             [(f"+{name} = {_shown(after)}", look.ansi[2], "", False)]]
+
+
+def _claude(look: Look) -> list[list[Run]]:
+    """Claude Code at work, with the first of your spinner words."""
+    theme = look.theme
+    text, words = theme.get("terminal.foreground"), theme.get("claude.spinner_verbs") or ("Thinking",)
+    return [[("> ", theme.get("colors.muted"), "", False), ("Make it warmer", text, "", False)],
+            [("● ", look.success, "", False), ("Update", text, "", True), ("(theme.toml)", text, "", False)], *_diff(look),
+            [(f"✻ {words[0]}…", look.accent, "", False)]]
 
 
 LOGO_WIDTH, LOGO_ROWS = 14, 7
@@ -730,15 +747,14 @@ class Painter:
         self.fill(snap, search, look.surface, 7 * z)
         text = self.label(snap, "ri", Box(search.x + 10 * z, search.y, search.w - 20 * z, search.h), family, size, look.text)
         self.fill(snap, Box(search.x + 11 * z + text, search.y + 6 * z, max(1, 1.4 * z), search.h - 12 * z), look.accent)
-        apps = (("Rice cooker", look.accent), ("Writer", look.info), ("Terminal", look.secondary), ("Print", look.success),
-                ("Drive", look.warning), ("Prism", look.error), ("Risotto", look.info), ("Brick", look.secondary))
+        apps = [(name, getattr(look, role)) for name, role in APPS]
         top = search.y + search.h + 7 * z
         area = Box(search.x, top, search.w, box.y + box.h - top - 6 * z)
         if look["launcher.layout"] == "grid":
             self._grid(snap, area, look, z, apps, family, size)
         else:
             step = 34 * z
-            for i, (name, color) in enumerate(apps[:min(look["launcher.lines"], math.ceil(area.h / step))]):
+            for i, (name, color) in enumerate(apps[:max(1, round(area.h / step))]):
                 line = Box(area.x, area.y + i * step, area.w, step - 3 * z)
                 if i == 0:
                     self.fill(snap, line, look.accent, 7 * z)
@@ -752,7 +768,7 @@ class Painter:
                            look.accent_text if i == 0 else look.text)
         snap.pop()
 
-    def _grid(self, snap: Gtk.Snapshot, area: Box, look: Look, z: float, apps: tuple, family: str, size: float) -> None:
+    def _grid(self, snap: Gtk.Snapshot, area: Box, look: Look, z: float, apps: list, family: str, size: float) -> None:
         across = max(3, int(area.w / (74 * z)))
         wide, high = area.w / across, 66 * z
         for i, (name, color) in enumerate(apps[:across * 2]):

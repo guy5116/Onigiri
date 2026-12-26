@@ -25,6 +25,11 @@ if TYPE_CHECKING:
     from onigiri.gui.window import Window
 
 LEFT_ALONE = "Not changed"
+# What a setting is part of. As long as that is switched off, it changes nothing, and its row is grey.
+NEEDS: tuple[tuple[str, Callable[[Callable[[str], Any]], bool]], ...] = (
+    ("niri.border_width", lambda now: now("niri.border")), ("niri.ring_", lambda now: now("niri.ring")),
+    ("niri.shadow_", lambda now: now("niri.shadow")), ("niri.blur_", lambda now: now("niri.blur") or now("terminal.blur")),
+    ("niri.animation_speed", lambda now: now("niri.animations")), ("terminal.blur", lambda now: now("terminal.opacity") < 1))
 _WORDS = {"24h": "24 hours", "12h": "12 hours", "xy": "Both ways", "x": "Sideways axis", "y": "Upright axis"}
 
 
@@ -103,6 +108,9 @@ class NumberControl(Control):
         self.name(self.scale)
         adjustment.connect("value-changed", lambda a: self.changed(round(a.get_value()) if whole else round(a.get_value(), 3)))
         self.adjustment, self.below = adjustment, self.scale
+        self._typing = False
+        spin.connect("changed", self._typed)
+        spin.connect("output", lambda _: self._typing)
         if not field.unit:
             return spin
         box = Gtk.Box(spacing=6)
@@ -110,6 +118,18 @@ class NumberControl(Control):
         box.append(dialogs.label(field.unit, "dim-label", wrap=False))
         self.name(spin)
         return box
+
+    def _typed(self, spin: Gtk.SpinButton) -> None:
+        """Every key counts, so that a number is not lost if somebody saves or closes the window without Enter. What they are
+        typing is left as it is meanwhile, also if it is too small so far."""
+        try:
+            value = float(spin.get_text().replace(",", "."))
+        except ValueError:
+            return
+        if value != round(self.adjustment.get_value(), spin.get_digits()):
+            self._typing = True
+            self.adjustment.set_value(value)
+            self._typing = False
 
     def put(self, value: Any) -> None:
         self.adjustment.set_value(value)
@@ -150,7 +170,7 @@ class TextControl(Control):
     """One line of text. Every key counts, so that the preview follows; what is not allowed is explained and not kept."""
 
     def make(self, field: Field) -> Gtk.Widget:
-        entry = Gtk.Entry(valign=Gtk.Align.CENTER, hexpand=True, max_length=600 if field.kind == "list" else 200)
+        entry = Gtk.Entry(valign=Gtk.Align.CENTER, hexpand=True, width_chars=16, max_length=600 if field.kind == "list" else 200)
         entry.connect("changed", lambda e: self.changed(self.read(e.get_text())))
         return entry
 
@@ -199,7 +219,7 @@ class NameControl(Control):
 
     def begin(self) -> None:
         field = self.row.field
-        Picker(self.row.window, field.label, lister(field), self.row.effective, self.changed,
+        Picker(self.row.window, field.label, lister(field), self.row.effective(field.key), self.changed,
                kind="cursor" if field.key == "cursor.theme" else "icons" if field.key == "icons.theme" else "font")
 
 
@@ -239,6 +259,7 @@ class SettingRow(Adw.PreferencesRow):
         self.window, self.field = window, field
         self.add_css_class("setting")
         self._shown: Any = object()
+        self._slug = ""  # the theme it shows
         self._opened = False  # Change was pressed, but there is no value yet
 
         self.words = words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
@@ -250,6 +271,8 @@ class SettingRow(Adw.PreferencesRow):
         self._error = dialogs.label("", "error", "setting-help")
         self._error.set_visible(False)
         self._state = dialogs.label("", "dim-label", "setting-state", wrap=False, xalign=0.5)
+        self._state.set_ellipsize(Pango.EllipsizeMode.END)
+        self._state.set_max_width_chars(18)
         self._change = dialogs.button("Change", "", f"Let this theme set: {field.label}", self.begin, "flat")
         self._reset = dialogs.button("", "edit-clear-symbolic", "", self.reset, "flat", "circular")
         self.control = CONTROLS[field.kind](self) if field.kind != "name" or lister(field) else TextControl(self)
@@ -275,18 +298,22 @@ class SettingRow(Adw.PreferencesRow):
     def is_set(self) -> bool:
         return self.window.editor.is_set(self.field.key)
 
-    @property
-    def effective(self) -> Any:
+    def effective(self, key: str) -> Any:
         """What applies now, also if the theme leaves it alone."""
-        value = self.window.editor.get(self.field.key)
-        return self.window.desk.get(self.field.key) if value is None else value
+        value = self.window.editor.get(key)
+        return self.window.desk.get(key) if value is None else value
 
     def refresh(self) -> None:
-        value, on = self.window.editor.get(self.field.key), self.is_set
-        if (value, on, self._opened) == self._shown:
+        editor, key = self.window.editor, self.field.key
+        value, on, slug = editor.get(key), self.is_set, editor.theme.slug
+        self._opened = self._opened and not on and slug == self._slug
+        idle = not all(needed(self.effective) for name, needed in NEEDS if key.startswith(name))
+        shown = (slug, value, on, self._opened, idle, self.window.yours.get(key))
+        if shown == self._shown:
             return
-        self._opened = self._opened and not on
-        self._shown = (value, on, self._opened)
+        self._shown, self._slug = shown, slug
+        self._complain("")
+        self.set_sensitive(not idle)
         visible = value is not None or self._opened
         self.control.show(value) if value is not None else None
         self.control.widget.set_visible(visible)
@@ -294,12 +321,26 @@ class SettingRow(Adw.PreferencesRow):
             self.control.below.set_visible(visible)
         self._change.set_visible(not visible)
         automatic = not on and self.field.kind == "color" and value is not None
-        self._state.set_label("Automatic" if automatic else LEFT_ALONE)
+        words = "Automatic" if automatic else self._yours()
+        self._state.set_label(words)
+        self._state.set_width_chars(min(len(words), 12))
+        self._state.set_tooltip_text("" if automatic else words)
         self._untouched.set_visible(automatic or not visible)
         self._reset.set_visible((on or self._opened) and self.field.key not in REQUIRED)
         words = "Leave it as it is" if self.field.optional else "Back to automatic"
         self._reset.set_tooltip_text(words)
         self._reset.update_property([Gtk.AccessibleProperty.LABEL], [f"{self.field.label}: {words}"])
+
+    def _yours(self) -> str:
+        """What stays as long as the theme says nothing, if that could be found out."""
+        value = self.window.yours.get(self.field.key)
+        if value in (None, ""):
+            return LEFT_ALONE
+        if isinstance(value, bool):
+            return "Yours: on" if value else "Yours: off"
+        if isinstance(value, (int, float)):
+            return f"Yours: {value:g} {self.field.unit}".rstrip()
+        return f"Yours: {dialogs.clean(pretty(value) if self.field.kind == 'enum' else value, 60)}"
 
     # ---- what the buttons do
     def start_value(self) -> Any:
@@ -321,6 +362,7 @@ class SettingRow(Adw.PreferencesRow):
         if start is not None:
             self.set_value(start)
         elif isinstance(self.control, TextControl):
+            self.control.show(None)
             self._opened = True
             self.refresh()
         self.control.begin()
@@ -343,7 +385,7 @@ class SettingRow(Adw.PreferencesRow):
         except ThemeError as error:
             self._complain(dialogs.sentence(error.message.removeprefix(f"{self.field.key}: ")))
         else:
-            self._complain("")
+            self._complain("")  # the same value again after a wrong one is nothing new, so nobody refreshes the row
 
     def _complain(self, text: str) -> None:
         self._error.set_label(text)
@@ -379,6 +421,8 @@ class Picker(Adw.Dialog):
         super().__init__(title=title, content_width=420, content_height=560)
         self.window, self.kind, self._chosen, self._now = window, kind, chosen, now
         self._arrows: dict[str, Gdk.Texture] = {}
+        self._filter = Gtk.StringFilter(expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"),
+                                        match_mode=Gtk.StringFilterMatchMode.SUBSTRING, ignore_case=True)
         self._search = Gtk.SearchEntry(placeholder_text="Search", hexpand=True)
         self._search.connect("search-changed", lambda entry: self._filter.set_search(entry.get_text()))
         self._search.connect("activate", lambda _: self._take(0))
@@ -392,13 +436,14 @@ class Picker(Adw.Dialog):
         self.set_child(view)
         self.set_focus(self._search)
         self.present(window)
-        ctx = window.ctx
+        ctx, job = window.ctx, f"names {kind} {title}"
+        dialogs.let_go(self, window.jobs, job)
 
         def work() -> tuple[list[str], dict[str, xcursor.Picture | None]]:
             found = names(ctx)
             return found, {name: xcursor.load(ctx, name, 32) for name in found} if kind == "cursor" else {}
 
-        window.jobs.look(f"names {kind} {title}", work, self._fill)
+        window.jobs.look(job, work, self._fill)
 
     def _fill(self, result: tuple[list[str], dict[str, Any]]) -> None:
         names, pictures = result
@@ -411,10 +456,7 @@ class Picker(Adw.Dialog):
             self._stack.add_named(empty, "list")
             self._stack.set_visible_child_name("list")
             return
-        self._filter = Gtk.StringFilter(expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"),
-                                        match_mode=Gtk.StringFilterMatchMode.SUBSTRING, ignore_case=True)
         self._model = Gtk.FilterListModel(model=Gtk.StringList.new(names), filter=self._filter)
-        self._filter.set_search(self._search.get_text())
         selection = Gtk.SingleSelection(model=self._model, autoselect=False, can_unselect=True)
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self._setup)

@@ -74,10 +74,6 @@ class Page:
     def busy(self, busy: bool) -> None:
         """A change is being made; other changes have to wait."""
 
-    def search(self) -> bool:
-        """Put the cursor into the page's search field. False if there is none."""
-        return False
-
 
 class SettingsPage(Page):
     """A page that is nothing but settings: (title, description, sections or setting names)."""

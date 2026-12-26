@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from gi.repository import Graphene, Gtk
 
 from onigiri import color as c
-from onigiri.gui.dialogs import label
+from onigiri.gui.dialogs import label, spoken
 from onigiri.gui.scene import Box, rect, rgba, rounded, stop
 
 MAX_CHROMA = 0.32
@@ -88,6 +88,7 @@ class ColorEditor(Gtk.Box):
         self.entry.add_css_class("monospace")
         self.entry.update_property([Gtk.AccessibleProperty.LABEL], ["Colour as #rrggbb"])
         self.entry.connect("changed", self._typed)
+        self.entry.connect("activate", self._typed, True)
         top.append(self._swatch)
         top.append(self.entry)
         self.append(top)
@@ -136,6 +137,13 @@ class ColorEditor(Gtk.Box):
         return box
 
     # ---- in and out
+    def close(self) -> None:
+        """Take what was typed last, and let go of everything: its handlers would keep it in memory, see dialogs.let_go."""
+        self._typed(self.entry, True)
+        while child := self.get_first_child():
+            self.remove(child)
+        vars(self).clear()
+
     def pick(self, color: str) -> None:
         self._take(color)
         self._changed(self.color)
@@ -146,7 +154,7 @@ class ColorEditor(Gtk.Box):
         self._lch = [lightness, chroma, hue if chroma > 0.002 else self._lch[2]]  # grey has no hue; keep the one we had
         self._show()
 
-    def _typed(self, entry: Gtk.Entry) -> None:
+    def _typed(self, entry: Gtk.Entry, done: bool = False) -> None:
         if self._quiet:
             return
         text = entry.get_text().strip()
@@ -156,7 +164,7 @@ class ColorEditor(Gtk.Box):
             entry.add_css_class("error")
             return
         entry.remove_css_class("error")
-        if len(text.lstrip("#")) == 3 or color == self.color:  # #abc may still become #abcdef
+        if color == self.color or not done and len(text.lstrip("#")) == 3:  # #abc may still become #abcdef
             return
         self._take(color)
         self._changed(self.color)
@@ -223,13 +231,19 @@ class ColorButton(Gtk.MenuButton):
         if self._hex:
             self._hex.set_label(color)
         self.set_tooltip_text(f"{self.name}: {color}{note}")
-        self.update_property([Gtk.AccessibleProperty.LABEL], [f"{self.name}, {color}{note}. Change it"])
+        spoken(self, f"{self.name}, {color}{note}. Change it")
         if self.editor and self.editor.color != color and self.get_active():
             self.editor._take(color)
 
     def _create(self, *_: object) -> None:
-        popover = Gtk.Popover()
+        if not self.get_popover():
+            self.set_popover(Gtk.Popover())
+            self.get_popover().connect("closed", self._closed)
         self.editor = ColorEditor(self.color, self._picked, self.palette(), self.against())
-        popover.set_child(self.editor)
-        popover.connect("closed", lambda _: setattr(self, "editor", None))
-        self.set_popover(popover)
+        self.get_popover().set_child(self.editor)
+
+    def _closed(self, popover: Gtk.Popover) -> None:
+        editor, self.editor = self.editor, None
+        if editor:
+            popover.set_child(None)
+            editor.close()

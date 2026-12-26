@@ -19,6 +19,7 @@ from onigiri.errors import OnigiriError  # noqa: E402
 from onigiri.gui.pages import find  # noqa: E402
 
 APP_ID = "io.github.guy5116.onigiri"
+NEEDED = (1, 7)  # libadwaita: ToggleGroup, WrapBox, dismiss_all
 
 
 class App(Adw.Application):
@@ -28,7 +29,7 @@ class App(Adw.Application):
                          flags=Gio.ApplicationFlags.NON_UNIQUE if ctx.sandbox else Gio.ApplicationFlags.DEFAULT_FLAGS)
         self.ctx = ctx
         self.page = page
-        self.problem: OnigiriError | None = None
+        self.problem: Exception | None = None
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -45,7 +46,7 @@ class App(Adw.Application):
             sys.excepthook = self._unexpected
             try:
                 window = Window(self, self.ctx, self.page)
-            except OnigiriError as error:  # not one theme can be loaded: the command line can say it better
+            except Exception as error:  # without a window nobody could end the program; the command line says what is wrong
                 self.problem = error
                 self.quit()
                 return
@@ -65,6 +66,9 @@ def run(ctx: Ctx, page: str | None = None) -> int:
         page = find(page).id  # complain about typos before anything opens
     if not Gdk.Display.get_default():  # Gtk.init_check() only tells the truth the first time, and that was the import
         raise OnigiriError("there is no screen to open a window on", "Everything works in the terminal too: onigiri --help")
+    if (Adw.MAJOR_VERSION, Adw.MINOR_VERSION) < NEEDED:
+        raise OnigiriError(f"the window needs libadwaita {'.'.join(map(str, NEEDED))} or newer, and this is "
+                           f"{Adw.MAJOR_VERSION}.{Adw.MINOR_VERSION}", "Everything works in the terminal too: onigiri --help")
     app = App(ctx, page)
     code = app.run(sys.argv[:1])
     if app.problem:

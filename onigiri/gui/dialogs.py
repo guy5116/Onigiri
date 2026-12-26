@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import re
 import time
 import traceback
 import unicodedata
 from collections.abc import Callable, Sequence
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
 from onigiri.errors import OnigiriError
+from onigiri.gui.work import Jobs
 
 MAX_DIFF_LINES = 3000
 
@@ -22,10 +25,19 @@ def clean(text: str, limit: int = 400) -> str:
     return shown if len(shown) <= limit else shown[:limit - 1] + "…"
 
 
+@cache
+def _names() -> frozenset[str]:
+    """niri, kitty, fish: programs that are written in lower case, also at the start of a sentence."""
+    from onigiri.targets import all_targets
+
+    return frozenset(target.name for target in all_targets())
+
+
 def sentence(text: str) -> str:
     """Messages of the engine start in lower case, because the command line puts them behind a sign."""
     text = clean(text, 1200)
-    return text[:1].upper() + text[1:] + ("" if not text or text[-1] in ".!?…:" else ".")
+    first = text[:1] if re.split(r"[^\w-]", text, maxsplit=1)[0] in _names() else text[:1].upper()
+    return first + text[1:] + ("" if not text or text[-1] in ".!?…:" else ".")
 
 
 def size(count: int) -> str:
@@ -33,13 +45,13 @@ def size(count: int) -> str:
 
 
 def when(stamp: float) -> str:
-    """Today 14:05, yesterday 09:12, 3 May 2026 18:40."""
+    """today 14:05, yesterday 09:12, 3 May 2026, 18:40"""
     then, now = time.localtime(stamp), time.localtime()
     clock = time.strftime("%H:%M", then)
     if then[:3] == now[:3]:
-        return f"Today {clock}"
+        return f"today {clock}"
     if then[:3] == time.localtime(time.time() - 86400)[:3]:
-        return f"Yesterday {clock}"
+        return f"yesterday {clock}"
     return f"{then.tm_mday} {time.strftime('%B %Y', then)}, {clock}"
 
 
@@ -70,6 +82,12 @@ def button(text: str = "", icon: str = "", tooltip: str = "", action: Callable[[
     if action:
         made.connect("clicked", lambda _: action())
     return made
+
+
+def spoken(widget: Gtk.Widget, words: str) -> None:
+    """What a screen reader says. In a menu button, a button inside of it is what gets the focus."""
+    for part in (widget, *([widget.get_first_child()] if isinstance(widget, Gtk.MenuButton) else [])):
+        part.update_property([Gtk.AccessibleProperty.LABEL], [words])
 
 
 def _plain(made: Any, title: str, subtitle: str) -> Any:
@@ -110,6 +128,20 @@ def nothing_yet(title: str, text: str) -> Gtk.Widget:
         made.set_justify(Gtk.Justification.CENTER)
         box.append(made)
     return box
+
+
+def let_go(dialog: Adw.Dialog, jobs: Jobs, *names: str) -> None:
+    """Forget these jobs when the dialog closes, and take it apart once it has left the window.
+
+    What it remembers and the handlers of its widgets hold each other where Python cannot see it, so every dialog that was ever
+    open would stay in memory. After this, nothing in it may be used any more.
+    """
+    def left(*_: Any) -> None:
+        if not dialog.get_parent():
+            GLib.idle_add(lambda: dialog.set_child(None) or vars(dialog).clear())
+
+    dialog.connect("closed", lambda _: [jobs.forget(name) for name in names])
+    dialog.connect("notify::parent", left)
 
 
 # ---- asking and telling

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from onigiri import color as c
-from onigiri import fsio
+from onigiri import fsio, tomltext
 from onigiri.ctx import Ctx
 from onigiri.errors import TargetError
 from onigiri.schema import Field
@@ -108,10 +108,19 @@ def check_ini(target: Target, stage: Stage, program: str, ours: Path, main: Path
 
 def stay_below(stage: Stage, path: Path, name: str, pattern: str) -> None:
     """Take our block out if the pattern matches somewhere below it, so that set_block puts it back at the end. For theme
-    pickers that add their choice to the end of a config, where it would win."""
+    pickers and other programs that add their choice to the end of a config, where it would win."""
     marks = re.search(rf">>> onigiri {name}\b", text := stage.read(path) or "")
     if marks and re.search(pattern, text[marks.end():], re.M):
         stage.remove_block(path, name)
+
+
+def note_below(stage: Stage, path: Path, name: str, pattern: str) -> None:
+    """Say so if something below our block may win over the theme. It stays where it is, because you may want that."""
+    text = stage.read(path) or ""
+    marks = re.search(rf"<<< onigiri {name}\b", text)
+    if marks and (found := re.search(pattern, text[marks.end():], re.M)):
+        stage.notes.append(f"{stage.ctx.tilde(path)} goes on after the Onigiri lines, and what comes later wins over the theme: "
+                           f"{found[1].strip()[:80]}. Move it above them if you do not want that.")
 
 
 def _listens(process: Path, programs: Sequence[str], number: int) -> bool:
@@ -202,7 +211,8 @@ class Kitty(_Terminal):
 
     def render(self, theme: Theme, stage: Stage) -> None:
         main = self.folder(stage.ctx) / "kitty.conf"
-        stay_below(stage, main, self.id, "^# BEGIN_KITTY_THEME")  # from `kitten themes`
+        # From `kitten themes`, and from Noctalia, which leaves its own line where it is
+        stay_below(stage, main, self.id, r"^(# BEGIN_KITTY_THEME|include themes/noctalia\.conf$)")
         stage.write(self.own(stage.ctx), self.config(theme))
         stage.set_block(main, self.id, f"include {self.own_name}", comment="#")
         self._notes(theme, stage, stage.read(main) or "")
@@ -225,7 +235,7 @@ class Kitty(_Terminal):
             ("Base", [line("foreground", t("terminal.foreground")), line("background", background),
                       line("selection_foreground", t("terminal.selection_fg")),
                       line("selection_background", t("terminal.selection_bg")),
-                      line("url_color", c.ensure_contrast(t("colors.secondary"), background, 3))]),
+                      line("url_color", theme.readable("colors.secondary", background))]),
             ("Cursor", [line("cursor", t("terminal.cursor")), line("cursor_text_color", t("terminal.cursor_text")),
                         line("cursor_trail_color", t("terminal.cursor")),
                         *optional("cursor_shape", "terminal.cursor_shape", str),
@@ -240,7 +250,7 @@ class Kitty(_Terminal):
                         *optional("window_padding_width", "terminal.padding", lambda px: f"{points(px):g}"), *padding]),
             ("Tabs", [*optional("tab_bar_style", "terminal.tab_style", str),
                       line("active_tab_foreground", t("colors.accent_text")), line("active_tab_background", accent),
-                      line("inactive_tab_foreground", c.ensure_contrast(t("colors.subtext"), overlay, 4.5)),
+                      line("inactive_tab_foreground", theme.readable("colors.subtext", overlay)),
                       line("inactive_tab_background", overlay),
                       line("tab_bar_background", "none"), line("tab_bar_margin_color", "none")]),
             ("Marks", [f for i, colour in enumerate((accent, t("colors.secondary"), t("colors.warning")), 1)
@@ -250,6 +260,8 @@ class Kitty(_Terminal):
 
     def _notes(self, theme: Theme, stage: Stage, text: str) -> None:
         """Things in kitty's config that keep a setting of the theme from showing."""
+        note_below(stage, self.folder(stage.ctx) / "kitty.conf", self.id,
+                   r"^[ \t]*((?:glob|env|gen)?include[ \t].*|(?:foreground|background|color\d+)[ \t].*)")
         automatic = [name for name in ("dark-theme.auto.conf", "light-theme.auto.conf", "no-preference-theme.auto.conf")
                      if stage.exists(self.folder(stage.ctx) / name)]
         if automatic:
@@ -318,49 +330,6 @@ _OFF = "# Onigiri sets this now: "
 Leaves = dict[tuple[str, ...], Any]
 
 
-def _skip_string(text: str, i: int) -> int:
-    """The position after the TOML string that starts at i, or the end of the text if nothing closes it."""
-    quote = text[i] * 3 if text.startswith(text[i] * 3, i) else text[i]
-    i += len(quote)
-    while i < len(text) and not text.startswith(quote, i):
-        i += 2 if quote[0] == '"' and text[i] == "\\" else 1
-    i += len(quote)
-    while len(quote) == 3 and text.startswith(quote[0], i):  # """a"""" ends with a quote of its own
-        i += 1
-    return i
-
-
-def _tokens(text: str, i: int) -> Iterator[tuple[int, int]]:
-    """Start and end of every piece of TOML from i on. Strings are one piece, comments and spaces are left out."""
-    while i < len(text):
-        if text[i] in "\"'":
-            start, i = i, _skip_string(text, i)
-            yield start, i
-        elif text[i] == "#":
-            i = text.find("\n", i) if text.find("\n", i) >= 0 else len(text)
-        else:
-            if text[i] not in " \t\r":
-                yield i, i + 1
-            i += 1
-
-
-def _statements(text: str) -> Iterator[tuple[int, int]]:
-    """The lines of a valid TOML file, those that belong together (arrays over several lines) as one."""
-    start = 0
-    while start < len(text):
-        depth, end = 0, len(text)
-        for a, b in _tokens(text, start):
-            if text[a:b] in ("[", "{"):
-                depth += 1
-            elif text[a:b] in ("]", "}"):
-                depth -= 1
-            elif text[a] == "\n" and not depth:
-                end = b
-                break
-        yield start, end
-        start = end
-
-
 def _leaves(tree: dict[str, Any], path: tuple[str, ...] = ()) -> Leaves:
     """Flat view of nested tables: ("colors", "primary", "background") -> value."""
     found: Leaves = {}
@@ -378,7 +347,7 @@ def _leaves(tree: dict[str, Any], path: tuple[str, ...] = ()) -> Leaves:
 def _read_toml(text: str) -> Iterator[tuple[int, int, bool, Leaves]]:
     """Every statement of a valid TOML file: start, end, whether it is a [table], and what it sets, with full names."""
     table: tuple[str, ...] = ()
-    for start, end in _statements(text):
+    for start, end in tomltext.statements(text):
         parsed = tomllib.loads(text[start:end])
         if text[start:end].lstrip().startswith("["):
             [(table, value)] = _leaves(parsed).items()
@@ -387,26 +356,6 @@ def _read_toml(text: str) -> Iterator[tuple[int, int, bool, Leaves]]:
             yield start, end, True, {table: None}
         else:
             yield start, end, False, _leaves(parsed, table)
-
-
-def _parses(text: str) -> bool:
-    try:
-        tomllib.loads(text)
-    except (tomllib.TOMLDecodeError, RecursionError):
-        return False
-    return True
-
-
-def _toml(value: Any) -> str:
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, list):
-        return "[" + ", ".join(map(_toml, value)) + "]"
-    if isinstance(value, dict):
-        return "{ " + ", ".join(f"{_toml(k)} = {_toml(v)}" for k, v in value.items()) + " }"
-    return str(value)
 
 
 def _switch_off(text: str, ours: Leaves) -> tuple[str, Leaves]:
@@ -429,13 +378,13 @@ def _switch_off(text: str, ours: Leaves) -> tuple[str, Leaves]:
 def _switch_on(text: str) -> str:
     """Undo _switch_off. A setting that you wrote again in the meantime counts; the old line is then dropped."""
     everything = re.sub(f"^{_OFF}", "", text, flags=re.M)
-    if _parses(everything) or not _parses(text):
+    if tomltext.parses(everything) or not tomltext.parses(text):
         return everything
     done, rest = "", text
     while match := re.search(rf"(?:^{_OFF}.*(?:\n|\Z))+", rest, re.M):
         done, off, rest = done + rest[:match.start()], re.sub(f"^{_OFF}", "", match[0], flags=re.M), rest[match.end():]
-        for start, end in _statements(off):
-            if _parses(done + off[start:end] + rest):
+        for start, end in tomltext.statements(off):
+            if tomltext.parses(done + off[start:end] + rest):
                 done += off[start:end]
     return done + rest
 
@@ -446,19 +395,28 @@ def _add_import(text: str, name: str) -> str | None:
     for wanted in (("general", "import"), ("import",)):  # the second is how it was before Alacritty 0.14
         for start, end, _, leaves in found:
             if list(leaves) == [wanted] and isinstance(leaves[wanted], list):
-                pieces = [(a, b) for a, b in _tokens(text[:end], start) if text[a] != "\n"]
+                pieces = [(a, b) for a, b in tomltext.tokens(text[:end], start) if text[a] != "\n"]
                 last = next(b for a, b in reversed(pieces[:-1]) if text[a] != ",")
-                return text[:last] + (f', "{name}"' if leaves[wanted] else f' "{name}" ') + text[last:]
+                ended = text[pieces[-2][0]] == ","
+                entry = (f', "{name}"' if leaves[wanted] else f' "{name}"') + ("" if ended else " ,")  # see _import
+                return text[:last] + entry + text[last:]
     for _, end, header, leaves in found:
         if header and ("general",) in leaves:
             head = text[:end] if text[:end].endswith("\n") else text[:end] + "\n"
-            return f'{head}import = ["{name}"]\n{text[end:]}'
+            return f"{head}{_import(name)}\n{text[end:]}"
     return None
 
 
+def _import(name: str) -> str:
+    """Our entry always has a comma after it, because Noctalia adds its theme to the list with sed and writes none before."""
+    return f'import = [\n    "{name}",\n]'
+
+
 def _remove_import(text: str, name: str) -> str:
-    quoted = re.escape(f'"{name}"')
-    for pattern in (rf"^import = \[{quoted}\]\n", rf",\s*{quoted}", rf"{quoted}\s*,\s*", rf" {quoted} ", quoted):
+    """The " ," is ours, unless something was added after it. The other forms are from earlier versions."""
+    ours = re.escape(f'"{name}"')
+    for pattern in (rf"^import = \[(\n    {ours},\n|{ours})\]\n", rf"[, ]\s*{ours} ,(?=(\s|#.*)*\])", rf",\s*{ours}",
+                    rf"{ours}\s*,\s*", rf" {ours} ", ours):
         text = re.sub(pattern, "", text, flags=re.M)
     return text
 
@@ -500,7 +458,7 @@ class Alacritty(_Terminal):
         for table, colour in (("search.matches", t("colors.secondary")), ("search.focused_match", t("colors.accent")),
                               ("hints.start", t("colors.accent")), ("hints.end", t("colors.secondary"))):
             put(f"colors.{table}", foreground=c.readable_on(colour), background=colour)
-        put("colors.footer_bar", foreground=c.ensure_contrast(t("colors.text"), overlay), background=overlay)
+        put("colors.footer_bar", foreground=theme.readable("colors.text", overlay), background=overlay)
         put("colors.normal", **dict(zip(ANSI, theme.ansi)))
         put("colors.bright", **dict(zip(ANSI, theme.ansi[8:])))
         return ours
@@ -521,20 +479,20 @@ class Alacritty(_Terminal):
         hooked = _add_import(text, name)
         stage.write(main, text if hooked is None else hooked)
         if hooked is None:
-            stage.set_block(main, self.id, f'[general]\nimport = ["{name}"]', comment="#")
+            stage.set_block(main, self.id, f"[general]\n{_import(name)}", comment="#")
         self._verify(stage.read(main) or "", name, shown, ours)
 
     @staticmethod
     def _layout(leaves: Leaves) -> str:
         tables: dict[tuple[str, ...], list[str]] = {}
         for (*table, key), value in leaves.items():
-            tables.setdefault(tuple(table), []).append(f"{_bare(key)} = {_toml(value)}")
-        return "".join(f"\n[{'.'.join(map(_bare, table))}]\n" + "\n".join(lines) + "\n" for table, lines in tables.items())
+            tables.setdefault(tuple(table), []).append(f"{tomltext.key(key)} = {tomltext.value(value)}")
+        return "".join(f"\n[{'.'.join(map(tomltext.key, table))}]\n" + "\n".join(lines) + "\n" for table, lines in tables.items())
 
     @staticmethod
     def _verify(text: str, name: str, shown: str, ours: Leaves) -> None:
         """Rare ways to write [general] cannot be extended. Better to say so than to leave a file Alacritty cannot read."""
-        config = tomllib.loads(text) if _parses(text) else {}
+        config = tomllib.loads(text) if tomltext.parses(text) else {}
         imports = config.get("general", {}).get("import") or config.get("import") or [None]
         if imports[-1] != name or ours.keys() & _leaves(config).keys():
             raise TargetError(f"{shown} is written in a way Onigiri cannot add to",
@@ -542,16 +500,18 @@ class Alacritty(_Terminal):
 
     def _clean(self, stage: Stage) -> None:
         """Your alacritty.toml as it was, with every setting switched on again."""
-        main = self.main(stage.ctx)
+        main, name = self.main(stage.ctx), stage.ctx.tilde(self.own(stage.ctx))
+        others = _remove_import(stage.get_block(main, self.id) or "", name)
         stage.remove_block(main, self.id)
         text = stage.read(main)
-        if text is not None:
-            stage.write(main, _switch_on(_remove_import(text, stage.ctx.tilde(self.own(stage.ctx)))))
+        if text is not None or '"' in others:  # another program may have added its own file to our list
+            text = _switch_on(_remove_import(text or "", name))
+            stage.write(main, text + (others.strip("\n") + "\n" if '"' in others else ""))
 
     def reload(self, ctx: Ctx, files: Sequence[FileChange], settings: Sequence[SettingChange]) -> list[str]:
         """Alacritty watches its files by itself, unless told not to."""
         text = (fsio.read_bytes(self.main(ctx)) or b"").decode("utf-8", "replace")
-        config = tomllib.loads(text) if _parses(text) else {}
+        config = tomllib.loads(text) if tomltext.parses(text) else {}
         if config.get("general", {}).get("live_config_reload", config.get("live_config_reload")) is False:
             return ["Open a new Alacritty window to see the change; live_config_reload is off in your config."]
         return []
@@ -559,10 +519,6 @@ class Alacritty(_Terminal):
     def eject(self, stage: Stage) -> None:
         self._clean(stage)
         stage.delete(self.own(stage.ctx))
-
-
-def _bare(key: str) -> str:
-    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else _toml(key)
 
 
 # ---- foot
@@ -608,7 +564,7 @@ class Foot(_Terminal):
                    f"cursor={bare('terminal.cursor_text')} {bare('terminal.cursor')}",
                    f"selection-foreground={bare('terminal.selection_fg')}",
                    f"selection-background={bare('terminal.selection_bg')}",
-                   f"urls={c.bare(c.ensure_contrast(secondary, t('terminal.background'), 3))}",
+                   f"urls={c.bare(theme.readable('colors.secondary', t('terminal.background')))}",
                    f"jump-labels={c.bare(c.readable_on(accent))} {c.bare(accent)}",
                    f"scrollback-indicator={c.bare(c.readable_on(secondary))} {c.bare(secondary)}", "",
                    *(f"regular{i}={c.bare(theme.ansi[i])}" for i in range(8)), "",
@@ -745,7 +701,7 @@ class WezTerm(_Terminal):
         t = theme.get
         accent, overlay, surface = t("colors.accent"), t("colors.overlay"), t("colors.surface")
         tab = lambda background, text: f"{{ bg_color = '{background}', fg_color = '{text}' }}"  # noqa: E731
-        quiet = tab(overlay, c.ensure_contrast(t("colors.subtext"), overlay, 4.5))
+        quiet = tab(overlay, theme.readable("colors.subtext", overlay))
         active = tab(accent, t("colors.accent_text"))
         lines = ["  config.colors = {",
                  f"    foreground = '{t('terminal.foreground')}',", f"    background = '{t('terminal.background')}',",

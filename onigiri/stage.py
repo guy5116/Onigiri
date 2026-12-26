@@ -9,8 +9,7 @@ from __future__ import annotations
 import difflib
 import os
 import re
-import shutil
-import stat
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,23 @@ from pathlib import Path
 from onigiri import fsio
 from onigiri.ctx import Ctx
 from onigiri.errors import ConflictError, TargetError
+
+
+_PICTURES = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".jxl", ".gif", ".bmp", ".ico", ".ttf", ".otf"}  # nobody runs these
+_MAX_DIFF = 1024 * 1024
+
+
+def visible(text: str) -> str:
+    """Names and contents of files for a terminal, with control characters spelled out: they could rub out other lines.
+
+    The icons of Nerd Fonts are in a private area of Unicode and stay as they are.
+    """
+    return "".join(ch if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp") else ascii(ch)[1:-1]
+                   for ch in text)
+
+
+def count(number: int, thing: str) -> str:
+    return f"{number} {thing}{'' if number == 1 else 's'}"
 
 
 @dataclass(frozen=True)
@@ -32,16 +48,20 @@ class FileChange:
         return "create" if self.before is None else "delete" if self.after is None else "change"
 
     def diff(self, ctx: Ctx) -> str:
-        """Unified diff for people. Binary files are summed up in one line."""
-        name = ctx.tilde(self.path)
-        try:
-            old = (self.before or b"").decode("utf-8")
-            new = (self.after or b"").decode("utf-8")
-        except UnicodeDecodeError:
-            return f"{name}: {len(self.before or b'')} → {len(self.after or b'')} bytes (not text)\n"
-        lines = difflib.unified_diff(old.splitlines(), new.splitlines(), "/dev/null" if self.before is None else name,
-                                     "/dev/null" if self.after is None else name, lineterm="")
-        return "\n".join(lines) + "\n"
+        """Unified diff for people. Pictures and very large files are summed up in one line.
+
+        A shell also runs a script with a few odd bytes in it, so those are spelled out instead of calling it "not text".
+        """
+        before, after, name = self.before or b"", self.after or b"", visible(ctx.tilde(self.path))
+        size = f"{name}: {len(before)} → {len(after)} bytes"
+        if self.path.suffix.lower() in _PICTURES:
+            return f"{size} (not text)\n"
+        if len(before) + len(after) > _MAX_DIFF:
+            return f"{size} (too large to show here; look at the file itself)\n"
+        old, new = (data.decode("utf-8", "backslashreplace").splitlines() for data in (before, after))
+        lines = list(difflib.unified_diff(old, new, "/dev/null" if self.before is None else name,
+                                          "/dev/null" if self.after is None else name, lineterm=""))
+        return "\n".join(map(visible, lines)) + "\n" if lines else f"{size} (only the line ends differ)\n"
 
 
 @dataclass(frozen=True)
@@ -50,6 +70,10 @@ class SettingChange:
     key: str
     before: str | None
     after: str | None
+
+    @property
+    def name(self) -> str:
+        return f"{self.provider} {self.key}"
 
 
 # How a managed block is commented, per kind of file: (before the text, after the text)
@@ -66,6 +90,8 @@ class Stage:
         self._files: dict[Path, bytes | None] = {}
         self._modes: dict[Path, int] = {}
         self._disk: dict[Path, bytes | None] = parent._disk if parent else {}  # what we saw, to notice other writers
+        self._live: dict[tuple[str, str], str | None] = parent._live if parent else {}  # the same for settings
+        self._same: dict[str, Path] = parent._same if parent else {}  # real file -> the name under which it was changed first
         self._settings: dict[tuple[str, str], str | None] = {}
         self.notes: list[str] = []  # things worth telling the person, e.g. "your fastfetch function overrides this"
 
@@ -74,7 +100,7 @@ class Stage:
         path = Path(os.path.normpath(path))
         if not path.is_absolute():
             raise ValueError(f"stage paths are absolute, got {path}")
-        return path
+        return self._same.get(os.path.realpath(path), path)  # two configs that are one file through a link are one change
 
     def read_bytes(self, path: Path) -> bytes | None:
         path = self._key(path)
@@ -102,15 +128,21 @@ class Stage:
 
     def write(self, path: Path, content: str | bytes, mode: int | None = None) -> None:
         path = self._key(path)
-        self.read_bytes(path)  # remember what is there now
+        self._remember(path)
         self._files[path] = content.encode("utf-8") if isinstance(content, str) else content
         if mode is not None:
             self._modes[path] = mode
 
     def delete(self, path: Path) -> None:
+        if path.is_symlink() and self.exists(path):  # it was there before us, so it stays, and the file behind it becomes empty
+            return self.write(path, b"{}\n" if path.suffix == ".json" else b"")
         path = self._key(path)
-        self.read_bytes(path)
+        self._remember(path)
         self._files[path] = None
+
+    def _remember(self, path: Path) -> None:
+        self.read_bytes(path)
+        self._same.setdefault(os.path.realpath(path), path)
 
     # ---- a few marked lines inside somebody else's file
     def _find_block(self, path: Path, text: str, name: str) -> tuple[int, int] | None:
@@ -135,7 +167,7 @@ class Stage:
     def set_block(self, path: Path, name: str, body: str, *, comment: str, at: str = "end") -> None:
         """Add or refresh a marked block. Everything outside the marks stays byte for byte as it was."""
         before, after = COMMENTS[comment]
-        block = (f"{before}{_BEGIN} {name} (managed by Onigiri; `onigiri eject` removes it){after}\n"
+        block = (f"{before}{_BEGIN} {name} (managed by Onigiri, changes in here are lost; `onigiri eject` removes it){after}\n"
                  f"{body.rstrip(chr(10))}\n{before}{_END} {name}{after}\n")
         text = self.read(path) or ""
         span = self._find_block(path, text, name)
@@ -143,21 +175,23 @@ class Stage:
             new = text[:span[0]] + block + text[span[1]:]
         elif at == "start":
             new = block + ("\n" + text if text else "")
-        else:
-            new = text + ("" if not text or text.endswith("\n") else "\n") + ("\n" if text else "") + block
+        else:  # a blank line in front, or none if the last line did not end: so remove_block knows how it was
+            new = text + ("\n" if text else "") + block
         self.write(path, new)
 
     def remove_block(self, path: Path, name: str) -> bool:
+        if b"onigiri" not in (self.read_bytes(path) or b""):  # then it does not matter whether it is text at all
+            return False
         text = self.read(path)
         span = self._find_block(path, text, name) if text else None
         if not span:
             return False
         head, tail = text[:span[0]], text[span[1]:]
-        if head.endswith("\n\n") and not tail:  # the blank line set_block put in front
-            head = head[:-1]
+        if not tail:
+            head = head.removesuffix("\n")
         if not head and tail.startswith("\n"):  # likewise, for blocks at the start
             tail = tail[1:]
-        if not (head + tail).strip():
+        if not (head + tail).strip() and not path.is_symlink():  # a link was there before us
             self.delete(path)  # the file held nothing but our block
         else:
             self.write(path, head + tail)
@@ -170,7 +204,14 @@ class Stage:
             if (provider, key) in stage._settings:
                 return stage._settings[provider, key]
             stage = stage.parent
-        return self.ctx.providers[provider].get([key])[key]
+        return self.live(provider, [key])[key]
+
+    def live(self, provider: str, keys: Iterable[str]) -> dict[str, str | None]:
+        """What these settings are right now, without what is staged. All in one question, and never twice."""
+        keys = list(keys)
+        unknown = [key for key in keys if (provider, key) not in self._live]
+        self._live.update({(provider, key): value for key, value in self.ctx.providers[provider].get(unknown).items()})
+        return {key: self._live[provider, key] for key in keys}
 
     def set_setting(self, provider: str, key: str, value: str | None) -> None:
         if not self.ctx.providers[provider].valid_key(key):
@@ -195,50 +236,9 @@ class Stage:
             wanted.setdefault(provider, {})[key] = value
         changes = []
         for provider, values in wanted.items():
-            now = self.ctx.providers[provider].get(values)
+            now = self.live(provider, values)
             changes += [SettingChange(provider, k, now[k], v) for k, v in values.items() if now[k] != v]
         return changes
-
-    def materialize(self, source: Path, destination: Path, *, max_bytes: int = 20 * 1024 * 1024) -> Path:
-        """Copy a config folder with the staged changes on top, so that the app's own checker can look at the result.
-
-        Links are followed; anything that is not a regular file is left out.
-        """
-        source = self._key(source)
-        total = 0
-        destination.mkdir(parents=True, exist_ok=True)
-        if source.is_dir():
-            for folder, folders, names in os.walk(source, followlinks=False):
-                folders[:] = [d for d in folders if d != ".git"]
-                for name in names:
-                    path = Path(folder) / name
-                    try:
-                        info = path.stat()
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(info.st_mode):
-                        continue
-                    total += info.st_size
-                    if total > max_bytes:
-                        raise TargetError(f"{self.ctx.tilde(source)} is too large to be checked safely")
-                    target = destination / path.relative_to(source)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, target)
-        layers: list[Stage] = []
-        stage: Stage | None = self
-        while stage:
-            layers.append(stage)
-            stage = stage.parent
-        for layer in reversed(layers):
-            for path, data in layer._files.items():
-                if path.is_relative_to(source):
-                    target = destination / path.relative_to(source)
-                    if data is None:
-                        target.unlink(missing_ok=True)
-                    else:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(data)
-        return destination
 
 
 def touched(changes: Iterable[FileChange], *roots: Path) -> bool:

@@ -24,6 +24,7 @@ from onigiri.kdl import Node, make
 from onigiri.schema import Field
 from onigiri.stage import FileChange, SettingChange, Stage
 from onigiri.targets.base import HEADER, Problem, Sources, Target
+from onigiri.targets.terminals import stay_below
 from onigiri.theme import Theme
 
 SYSTEM_CONFIG = Path("/etc/niri/config.kdl")
@@ -125,10 +126,12 @@ def _blur(theme: Theme) -> Node | None:
 
 
 def _recent_windows(theme: Theme) -> Node | None:
-    """Alt+Tab. The highlight is a large area behind the window, so the accent is toned down."""
+    """Alt+Tab. The highlight is a large area behind the window, so the accent is toned down. The window's title stands on
+    it, and niri always writes that in white."""
+    active = c.mix(theme.get("colors.background"), theme.get("niri.border_active"), 0.6)
     highlight = make("highlight", children=[
-        make("active-color", c.mix(theme.get("colors.background"), theme.get("niri.border_active"), 0.6)),
-        make("urgent-color", theme.get("niri.border_urgent"))])
+        make("active-color", c.ensure_contrast(active, "#ffffff")),
+        make("urgent-color", c.ensure_contrast(theme.get("niri.border_urgent"), "#ffffff"))])
     radius = theme.get("niri.corner_radius")
     if radius is not None:
         highlight.children.append(make("corner-radius", radius))
@@ -140,28 +143,47 @@ def _cursor(theme: Theme) -> Node | None:
 
 
 # ---- window rules
-def _exceptions(rules: Iterable[Node], sets: Callable[[Node], bool]) -> list[Node]:
-    """The windows that your own rules treat specially for one setting, as lines for our rule to leave them out.
+def _heads(rules: Iterable[Node], sets: Callable[[Node], bool]) -> list[list[Node]]:
+    """Where one setting of the theme goes, as the match and exclude lines of our rules: all windows except those that your
+    own rules treat specially.
 
     A rule counts as special if it asks for more than focus, for example for an app. A general rule of yours is what the
-    theme replaces; the windows it leaves out are left out by ours as well, and rules before it no longer matter.
+    theme replaces; the windows it leaves out are left out by ours as well, and rules before it no longer matter. What a
+    special rule excludes would get the setting from neither side, so it needs a rule of its own.
     """
-    found: dict[str, Node] = {}
-    for rule in rules:
-        if not sets(rule):
-            continue
-        matches = [n for n in rule.children if n.name == "match"]
+    special: list[tuple[list[Node], list[Node]]] = []  # the windows of a rule, and what it excludes
+    for rule in filter(sets, rules):
+        matches, excludes = ([n for n in rule.children if n.name == name] for name in ("match", "exclude"))
         if matches and all(set(m.props) - _FOCUS for m in matches):
-            special = matches
+            special.append((matches, excludes))
         else:
-            found, special = {}, [n for n in rule.children if n.name == "exclude"]
-        found |= {kdl.inline(n): make("exclude", props={k: v.data for k, v in n.props.items()}) for n in special}
-    return list(found.values())
+            special = [(excludes, [])]
+
+    def leave_out(entries: Sequence[tuple[list[Node], list[Node]]]) -> list[Node]:
+        lines = {kdl.inline(n): _line_for("exclude", n) for windows, _ in entries for n in windows}
+        return list(lines.values())
+
+    heads = [leave_out(special)]
+    for i, (matches, excludes) in enumerate(special):
+        missed = [_line_for("match", m, e) for m in matches for e in excludes if not m.props.keys() & e.props.keys()]
+        if missed:
+            heads.append([*missed, *leave_out(special[:i] + special[i + 1:])])
+    return heads
+
+
+def _line_for(name: str, *nodes: Node) -> Node:
+    return make(name, props={key: value.data for node in nodes for key, value in node.props.items()})
 
 
 def _blurs(rule: Node) -> bool:
     effect = rule.child("background-effect")
     return bool(effect and effect.child("blur"))
+
+
+def _describe(rule: Node) -> str:
+    if rule.child("match"):
+        return "Windows that a rule of yours leaves out"
+    return "All windows" + (", except those that your own rules treat specially" if rule.child("exclude") else "")
 
 
 def _window_rules(theme: Theme, own: Sequence[Node], blur: bool) -> list[tuple[str, Node]]:
@@ -173,19 +195,23 @@ def _window_rules(theme: Theme, own: Sequence[Node], blur: bool) -> list[tuple[s
                        (lambda r: bool(r.child("clip-to-geometry")), make("clip-to-geometry", True))]
     if blur:
         everywhere.append((_blurs, make("background-effect", children=[make("blur", True)])))
-    grouped: dict[str, Node] = {}  # settings with the same exceptions share a rule
+    grouped: dict[str, Node] = {}  # settings for the same windows share a rule
     for sets, setting in everywhere:
-        exceptions = _exceptions(own, sets)
-        rule = grouped.setdefault("\n".join(map(kdl.inline, exceptions)), make("window-rule", children=exceptions))
-        rule.children.append(setting)
-    rules = [("All windows" + (", except those that your own rules treat specially" if rule.child("exclude") else ""), rule)
-             for rule in grouped.values()]
+        for head in _heads(own, sets):
+            rule = grouped.setdefault("\n".join(map(kdl.inline, head)), make("window-rule", children=head))
+            rule.children.append(setting)
+    rules = [(_describe(rule), rule) for rule in grouped.values()]
     see_through = make("draw-border-with-background", False)
     if opacity is not None:
-        exceptions = _exceptions(own, lambda r: bool(r.child("opacity")))
-        settings = [make("opacity", opacity)] + ([see_through] if opacity < 1 else [])
-        rules.append(("Windows you are not working in", make("window-rule", children=[
-            make("match", props={"is-active": False}), *exceptions, *settings])))
+        inactive = make("match", props={"is-active": False})
+        for head in _heads(own, lambda r: bool(r.child("opacity"))):
+            matches = [_line_for("match", n, inactive) for n in head if n.name == "match"
+                       if "is-active" not in n.props or n.props["is-active"].data is False]
+            if not matches and any(n.name == "match" for n in head):
+                continue
+            rules.append(("Windows you are not working in", make("window-rule", children=[
+                *(matches or [inactive]), *(n for n in head if n.name == "exclude"), make("opacity", opacity),
+                *([see_through] if opacity < 1 else [])])))
     if (theme.get("terminal.opacity") or 1) < 1:
         rules.append(("Without this, the border colour would shine through see-through terminals", make("window-rule", children=[
             make("match", props={"app-id": TERMINALS}), see_through])))
@@ -229,6 +255,7 @@ class Niri(Target):
             stage.notes.append(f"niri has no config at {ctx.tilde(config)}, so nothing loads {ctx.tilde(own)} yet.")
             return
         if not self._hooked_by_hand(stage):
+            stay_below(stage, config, "niri", r'^include "noctalia\.kdl"$')
             optional = "optional=true " if recent else ""  # niri then starts even if onigiri.kdl gets lost
             stage.set_block(config, "niri", f'include {optional}"{own.name}"', comment="//")
         self._note_later_settings(stage, own)

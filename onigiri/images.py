@@ -290,20 +290,20 @@ def palette(path: Path, mode: str | None = None) -> dict[str, str]:
 
     vivid = max(0.075, min(0.135, 0.05 + chroma * 0.55))
     ansi = {name: readable(c.from_oklch(light if dark else shady, vivid * (0.85 if name == "cyan" else 1),
-                                        _pull(anchor, hues)), 4)
+                                        _pull(anchor, hues)), 4.5)
             for name, (anchor, light, shady) in _ANSI.items()}
     surface, overlay, border = (0.04, 0.085, 0.18) if dark else (0.03, 0.07, 0.17)
     colors = {
         "background": background, "text": text, "accent": accent,
         "surface": shade(surface, 1.1), "overlay": shade(overlay, 1.2), "border": shade(border, 1.4),
-        "muted": readable(shade(0.40 if dark else 0.38, 1.5), 3.6),
-        "subtext": readable(shade(0.62 if dark else 0.55, 1.2), 4.6),
-        "accent_text": c.readable_on(accent, *((background, text) if dark else (text, background))),
+        "muted": readable(shade(0.40 if dark else 0.38, 1.5), 4.5),
+        "subtext": readable(shade(0.62 if dark else 0.55, 1.2), 4.5),
+        "accent_text": c.text_on(accent, c.readable_on(accent, background, text)),
         "secondary": readable(second, 4.5),
         "success": ansi["green"], "warning": ansi["yellow"], "error": ansi["red"], "info": ansi["blue"],
     }
     terminal = [colors["overlay"], *ansi.values(), colors["subtext"],
-                colors["muted"], *(readable(c.adjust(value, lightness=0.07 * up), 4) for value in ansi.values()), text]
+                colors["muted"], *(readable(c.adjust(value, lightness=0.07 * up), 4.5) for value in ansi.values()), text]
     return {**{f"colors.{k}": v for k, v in colors.items()}, **{f"terminal.color{i}": v for i, v in enumerate(terminal)}}
 
 

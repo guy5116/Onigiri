@@ -44,17 +44,17 @@ def test_files_look_like_saved_ones(bundled):
 
 
 def test_text_is_readable(bundled):
-    limits = {"text": 7, "subtext": 4.5, "muted": 3.5, "accent": 4.5, "secondary": 4.5, "success": 4.5, "warning": 4.5,
+    limits = {"text": 7, "subtext": 4.5, "muted": 4.5, "accent": 4.5, "secondary": 4.5, "success": 4.5, "warning": 4.5,
               "error": 4.5, "info": 4.5}
     background = bundled["colors.background"]
     for role, least in limits.items():
         assert c.contrast(bundled[f"colors.{role}"], background) >= least, role
     for i in range(1, 16):
-        assert c.contrast(bundled.ansi[i], background) >= (3.5 if i == 8 else 4.5), i
+        assert c.contrast(bundled.ansi[i], background) >= 4.5, i
     for ground in ("surface", "overlay"):
         assert c.contrast(bundled["colors.text"], bundled[f"colors.{ground}"]) >= 7, ground
         assert c.contrast(bundled["colors.subtext"], bundled[f"colors.{ground}"]) >= 4.5, ground
-    assert c.contrast(bundled["colors.muted"], bundled["colors.surface"]) >= 3.3
+    assert c.contrast(bundled["colors.muted"], bundled["colors.surface"]) >= 3.9
     assert c.contrast(bundled["colors.accent_text"], bundled["colors.accent"]) >= 4.5
     assert c.contrast(bundled["terminal.selection_fg"], bundled["terminal.selection_bg"]) >= 6
 

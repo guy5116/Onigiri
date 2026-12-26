@@ -8,11 +8,13 @@ import pytest
 from onigiri import color as c
 from onigiri.ctx import Result
 from onigiri.stage import Stage
-from onigiri.targets.noctalia import SCHEME, Noctalia, _meaning, counterpart, variant
+from onigiri.targets import get_targets
+from onigiri.targets.noctalia import SCHEME, Noctalia, _meaning, counterpart, does_itself, templates_on, variant
 from onigiri.theme import parse
 
 DARK = parse('[colors]\nbackground = "#101014"\ntext = "#e8e6e3"\naccent = "#e46767"\n', "dark")
 LIGHT = parse('[colors]\nbackground = "#faf6ef"\ntext = "#2a2622"\naccent = "#a83a3a"\n', "light")
+PASTEL = parse('[colors]\nbackground = "#fbf7f4"\ntext = "#3a3335"\naccent = "#f2b8c6"\n', "pastel")
 YELLOW = parse('[colors]\nbackground = "#ffffff"\ntext = "#000000"\naccent = "#ffe100"\n', "yellow")
 
 
@@ -47,7 +49,7 @@ def palette(ctx):
 
 
 # ---- colours
-@pytest.mark.parametrize("theme", [DARK, LIGHT, YELLOW], ids=lambda t: t.slug)
+@pytest.mark.parametrize("theme", [DARK, LIGHT, YELLOW, PASTEL], ids=lambda t: t.slug)
 def test_both_modes_can_be_read(ctx, target, shell, theme):
     apply(target, theme, ctx)
     for mode in ("dark", "light"):
@@ -55,6 +57,8 @@ def test_both_modes_can_be_read(ctx, target, shell, theme):
         for ground, words in (("mSurface", "mOnSurface"), ("mSurfaceVariant", "mOnSurfaceVariant"), ("mHover", "mOnHover"),
                               ("mSecondary", "mOnSecondary"), ("mTertiary", "mOnTertiary"), ("mError", "mOnError")):
             assert c.contrast(colors[ground], colors[words]) >= 4.4, (mode, ground)
+        for words in ("mPrimary", "mSecondary", "mTertiary", "mError"):  # Noctalia writes with these as well
+            assert c.contrast(colors["mSurface"], colors[words]) >= 4.5 <= c.contrast(colors["mSurfaceVariant"], colors[words])
         assert (c.luminance(colors["mSurface"]) < 0.5) == (mode == "dark")
         flat = [*(v for v in colors.values() if isinstance(v, str)), *colors["terminal"]["normal"].values(),
                 *colors["terminal"]["bright"].values()]
@@ -230,3 +234,42 @@ def test_detect(ctx, target, installed):
     assert "not installed" in target.detect(ctx)
     installed("noctalia")
     assert target.detect(ctx) is None
+
+
+# ---- its templates for other apps
+def test_which_apps_noctalia_colours_itself(ctx, installed):
+    installed("noctalia")
+    config, state = ctx.config / "noctalia", ctx.state / "noctalia/settings.toml"
+    config.mkdir(parents=True)
+    state.parent.mkdir(parents=True)
+    assert templates_on(ctx) == set()
+    (config / "a.toml").write_text('[theme.templates]\nbuiltin_ids = ["btop", "gtk4"]\n')
+    (config / "b.toml").write_text("not [ toml")
+    assert templates_on(ctx) == {"btop", "gtk4"}
+    assert "Noctalia colours btop itself" in does_itself(ctx, "btop", "btop") and does_itself(ctx, "cava", "Cava") is None
+    state.write_text('[theme.templates]\nbuiltin_ids = ["cava"]\n')  # what was clicked wins over what was written
+    assert templates_on(ctx) == {"cava"}
+    for text in ("[theme.templates]\nenable_builtin_templates = false\n", '[theme.templates]\nbuiltin_ids = "cava"\n'):
+        state.write_text(text)
+        assert templates_on(ctx) == set()
+    state.write_text('theme = "odd"\n')
+    assert templates_on(ctx) == {"btop", "gtk4"}
+    installed()
+    assert does_itself(ctx, "btop", "btop") is None
+
+
+@pytest.mark.parametrize("kind, app", [("builtin", "btop"), ("builtin", "cava"), ("community", "yazi"), ("community", "micro"),
+                                       ("community", "bat"), ("community", "starship")])
+def test_apps_that_noctalia_colours_are_left_to_it(ctx, installed, kind, app):
+    """Its script picks its own theme again after every change of the colours, so ours would only last for a moment."""
+    installed("noctalia", app)
+    ctx.config.mkdir(parents=True, exist_ok=True)
+    (ctx.config / "starship.toml").touch()
+    [other] = get_targets([app])
+    assert other.detect(ctx) is None
+    settings = ctx.config / "noctalia/settings.toml"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(f'[theme.templates]\n{kind}_ids = ["{app}"]\n')
+    assert "Noctalia" in other.detect(ctx)
+    settings.write_text(f'[theme.templates]\n{kind}_ids = ["{app}"]\nenable_{kind}_templates = false\n')
+    assert other.detect(ctx) is None

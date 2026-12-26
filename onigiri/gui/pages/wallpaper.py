@@ -63,9 +63,11 @@ class PAGE(Page):
 
     def set(self, path: Path) -> None:
         """Only pictures that can be read become the wallpaper."""
+        slug = self.editor.theme.slug
 
         def done(_: object) -> None:
-            self.window.attempt(lambda: self.editor.set("wallpaper.path", str(path)), "This file cannot be the wallpaper")
+            if self.editor.theme.slug == slug:  # a slow disk may have taken longer than opening another theme
+                self.window.attempt(lambda: self.editor.set("wallpaper.path", str(path)), "This file cannot be the wallpaper")
 
         self.window.jobs.look("check picture", lambda: images.check_image(path), done,
                               lambda error: self.window.show_error(error, "This file cannot be the wallpaper"))

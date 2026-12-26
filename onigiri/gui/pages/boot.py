@@ -30,8 +30,16 @@ CALM = 450  # milliseconds without an edit before the pictures are drawn again
 
 def look_of(theme: Theme) -> tuple[Any, ...]:
     """Everything the boot look depends on. As long as this is the same, so are the pictures and an earlier check."""
-    keys = [key for key in schema.fields() if key.startswith(("boot.", "colors.", "wallpaper.path"))]
-    return tuple(theme.get(key) for key in keys)
+    keys = [key for key in schema.fields() if key.startswith(("boot.", "colors.", "terminal.", "wallpaper.path"))]
+    return *map(theme.get, keys), *(_version(theme.path(key)) for key in ("wallpaper.path", "boot.wallpaper"))
+
+
+def _version(path: Path | None) -> int:
+    """Another picture may lie under the same name by now."""
+    try:
+        return path.stat().st_mtime_ns if path else 0
+    except OSError:
+        return 0
 
 
 class Film(Gtk.Picture):
@@ -44,20 +52,34 @@ class Film(Gtk.Picture):
         self.frames: list[Gdk.Texture] = []
         self.fps = 25.0
         self.playing = True
-        self._begun = 0
-        self.add_tick_callback(self._tick)
+        self._begun = self._ticks = 0
+        for signal in ("map", "unmap"):
+            self.connect(signal, lambda _: self._run())
 
     def play(self, frames: list[Gdk.Texture], fps: float) -> None:
         self.frames, self.fps, self._begun = frames, max(1.0, fps), 0
         self.set_paintable(frames[len(frames) // 2] if frames else None)
+        self._run()
+
+    def pause(self, on: bool) -> None:
+        self.playing = not on
+        self._run()
+
+    def _run(self) -> None:
+        """Only while it moves and can be seen: each tick keeps the whole window drawing."""
+        wanted = self.playing and self.get_mapped() and bool(self.frames)
+        if wanted and not self._ticks:
+            self._ticks = self.add_tick_callback(self._tick)
+        elif self._ticks and not wanted:
+            self.remove_tick_callback(self._ticks)
+            self._ticks = 0
 
     def _tick(self, _: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
-        if self.playing and self.frames:
-            now = clock.get_frame_time()
-            self._begun = self._begun or now
-            frame = self.frames[int((now - self._begun) / 1e6 * self.fps) % len(self.frames)]
-            if self.get_paintable() is not frame:
-                self.set_paintable(frame)
+        now = clock.get_frame_time()
+        self._begun = self._begun or now
+        frame = self.frames[int((now - self._begun) / 1e6 * self.fps) % len(self.frames)]
+        if self.get_paintable() is not frame:
+            self.set_paintable(frame)
         return True
 
 
@@ -101,6 +123,7 @@ class PAGE(Page):
 
     def groups(self) -> Iterable[Gtk.Widget]:
         self._drawn: Any = None
+        self._photo = False  # the picture of the menu is one of the real menu
         self._checked: Any = None  # (look, parts) of the last check that went well
         self._later = 0
         self._visible = False
@@ -153,11 +176,13 @@ class PAGE(Page):
         self._screens.set_visible_child_name(name)
         self._play.set_visible(name == "splash")
         self._try.set_visible(name == "menu")
-        self._caption.set_label("A drawing from your theme." if name == "menu" else
-                                "A drawing of the animation, at its real speed.")
+        self._caption.set_label("A drawing of the animation, at its real speed." if name == "splash" else
+                                "A photo of the real boot menu, taken in a virtual machine." if self._photo else
+                                "A drawing from your theme.")
 
     def _play_or_pause(self) -> None:
-        self.film.playing = on = not self.film.playing
+        on = not self.film.playing
+        self.film.pause(not on)
         self._play.set_icon_name(f"media-playback-{'pause' if on else 'start'}-symbolic")
         self._play.set_tooltip_text("Pause" if on else "Play")
         self._play.update_property([Gtk.AccessibleProperty.LABEL], ["Pause" if on else "Play"])
@@ -199,19 +224,23 @@ class PAGE(Page):
 
         def menu_drawn(picture: Gdk.Texture | None) -> None:
             self._drawing.set_visible(False)
-            self._menu.set_paintable(picture)
-            self._turn()  # what it says below may have been about a photo or a problem
+            self._show_menu(picture, photo=False)
 
         self.window.jobs.look("boot menu", lambda: texture(boot.preview_menu(theme, MENU_SIZE)), menu_drawn, self._not_drawn)
         self.window.jobs.look("boot splash", film, lambda found: self.film.play(*found), self._not_drawn)
         return False
+
+    def _show_menu(self, picture: Gdk.Texture | None, *, photo: bool) -> None:
+        self._menu.set_paintable(picture)
+        self._photo = photo
+        self._turn()  # says what it is, also after a problem
 
     def _not_drawn(self, error: BaseException) -> None:
         self._drawing.set_visible(False)
         self._caption.set_label(f"This look cannot be drawn. {dialogs.sentence(getattr(error, 'message', str(error)))}")
 
     def try_out(self) -> None:
-        boot, theme = Boot(self.window.ctx, self._tell), self.editor.snapshot()
+        boot, theme, look = Boot(self.window.ctx, self._tell), self.editor.snapshot(), look_of(self.editor.theme)
         self._try.set_sensitive(False)
         self._drawing.set_visible(True)
 
@@ -221,8 +250,10 @@ class PAGE(Page):
 
         def done(picture: Gdk.Texture | None) -> None:
             finish()
-            self._menu.set_paintable(picture)
-            self._caption.set_label("A photo of the real boot menu, taken in a virtual machine.")
+            if look_of(self.editor.theme) == look:
+                self._show_menu(picture, photo=True)
+            else:
+                self.window.toast("The look has changed since you tried it. Try it again to see the new one.")
 
         def failed(error: BaseException) -> None:
             finish()
@@ -308,6 +339,10 @@ class PAGE(Page):
     def busy(self, busy: bool) -> None:
         self._show_steps()
 
+    def disk_changed(self) -> None:
+        """The helper may have been installed in a terminal meanwhile."""
+        self._look_around()
+
     def _show_steps(self) -> None:
         """Install is only offered for exactly the look that has just passed the check."""
         free = not self.window.jobs.changing and (self.window.ctx.sandbox or not self._needed)
@@ -328,16 +363,6 @@ class PAGE(Page):
 
         prepare: drawing the pictures, which happens before the helper is asked. If that fails, nothing can be broken yet.
         """
-        while child := self._doing.get_first_child():
-            self._doing.remove(child)
-        line = Gtk.Box(spacing=10)
-        line.append(Adw.Spinner())
-        line.append(dialogs.label(what, "heading"))
-        self._doing.append(line)
-        self._doing.append(dialogs.label("Do not switch the computer off until this is done." if changes else
-                                         "This changes nothing about how the computer starts.", "dim-label"))
-        self._doing.set_visible(True)
-        self._result.set_visible(False)
         boot, asked = Boot(self.window.ctx, self._tell), []
 
         def job() -> dict[str, Any]:
@@ -353,7 +378,18 @@ class PAGE(Page):
             self._doing.set_visible(False)
             self.trouble(error, changes and bool(asked))
 
-        self.window.jobs.change(what, job, finished, failed)
+        if not self.window.change(what, job, finished, failed):
+            return
+        while child := self._doing.get_first_child():
+            self._doing.remove(child)
+        line = Gtk.Box(spacing=10)
+        line.append(Adw.Spinner())
+        line.append(dialogs.label(what, "heading"))
+        self._doing.append(line)
+        self._doing.append(dialogs.label("Do not switch the computer off until this is done." if changes else
+                                         "This changes nothing about how the computer starts.", "dim-label"))
+        self._doing.set_visible(True)
+        self._result.set_visible(False)
 
     def _tell(self, text: str) -> None:
         """Called from the thread that does the work."""

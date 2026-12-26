@@ -48,11 +48,6 @@ def _backdrop(theme: Theme) -> str:
     return c.with_alpha(theme["colors.background"], theme["launcher.opacity"] or 1)
 
 
-def _highlight(theme: Theme) -> str:
-    """The accent as text on the background."""
-    return c.ensure_contrast(theme["colors.accent"], theme["colors.background"], 3.5)
-
-
 def _inner(radius: int) -> int:
     """Corners inside a rounded box look right if they are a little less round."""
     return max(0, radius - 4)
@@ -74,6 +69,7 @@ class Fuzzel(_Launcher):
         main, own = self.folder(stage.ctx) / "fuzzel.ini", self.folder(stage.ctx) / "onigiri.ini"
         yours = (stage.read(main) or "").partition("# >>> onigiri fuzzel")[0]
         stage.write(own, self.config(theme, yours))
+        stay_below(stage, main, self.id, r"^include=.*/themes/noctalia$")
         stage.set_block(main, self.id, f"[main]\ninclude={stage.ctx.tilde(own)}", comment="#")
 
     def config(self, theme: Theme, yours: str) -> str:
@@ -98,12 +94,12 @@ class Fuzzel(_Launcher):
         if t("launcher.radius") is not None:
             border += [f"radius={t('launcher.radius')}", f"selection-radius={_inner(t('launcher.radius'))}"]
         solid = lambda key: c.bare(t(key)) + "ff"  # noqa: E731
-        match = c.bare(_highlight(theme)) + "ff"
-        colours = [f"background={_backdrop(theme)[1:]}", f"text={solid('colors.text')}", f"message={solid('colors.subtext')}",
-                   f"prompt={match}", f"placeholder={solid('colors.muted')}", f"input={solid('colors.text')}", f"match={match}",
+        text = lambda key: c.bare(theme.readable(key, t("colors.background"))) + "ff"  # noqa: E731
+        accent, muted = text("colors.accent"), text("colors.muted")
+        colours = [f"background={_backdrop(theme)[1:]}", f"text={solid('colors.text')}", f"message={text('colors.subtext')}",
+                   f"prompt={accent}", f"placeholder={muted}", f"input={solid('colors.text')}", f"match={accent}",
                    f"selection={solid('colors.accent')}", f"selection-text={solid('colors.accent_text')}",
-                   f"selection-match={solid('colors.accent_text')}", f"counter={solid('colors.muted')}",
-                   f"border={solid('colors.accent')}"]
+                   f"selection-match={solid('colors.accent_text')}", f"counter={muted}", f"border={solid('colors.accent')}"]
         parts = [("main", main), ("border", border), ("colors", colours)]
         return f"# {HEADER}\n" + "".join(f"\n[{name}]\n" + "\n".join(lines) + "\n" for name, lines in parts if lines)
 
@@ -142,9 +138,11 @@ class Rofi(_Launcher):
 
     def style(self, theme: Theme, yours: str) -> str:
         t = theme.get
-        text, muted, accent, on_accent = (t(f"colors.{key}") for key in ("text", "muted", "accent", "accent_text"))
-        everything, window = [("text-color", text), ("border-color", t("colors.border")), ("background-color", "transparent")], []
-        settings = []
+        text, accent, error, line = (t(f"colors.{key}") for key in ("text", "accent", "error", "border"))
+        field = t("colors.surface") if t("launcher.layout") else t("colors.background")  # what the input stands on
+        muted, urgent = (theme.readable(f"colors.{key}", t("colors.background")) for key in ("muted", "error"))
+        everything = [("text-color", text), ("border-color", line), ("separatorcolor", line), ("background-color", "transparent")]
+        settings, window = [], []
         if t("launcher.font"):
             size = re.findall(r'(?<![\w-])font:\s*"[^"\n]*?(\d+(?:\.\d+)?)"', yours)
             everything.insert(0, ("font", f'"{t("launcher.font")} {size[-1] if size else 12}"'))
@@ -165,19 +163,20 @@ class Rofi(_Launcher):
             ("configuration", settings), ("*", everything),
             ("window", [*window, ("background-color", _backdrop(theme)), ("border-color", accent)]),
             ("mainbox, inputbar, message, listview, mode-switcher, sidebar", plain),
-            ("prompt, textbox-prompt-colon", [*plain, ("text-color", _highlight(theme))]),
-            ("entry", [*plain, ("text-color", text), ("placeholder-color", muted)]),
+            ("prompt, textbox-prompt-colon", [*plain, ("text-color", theme.readable("colors.accent", field))]),
+            ("entry", [*plain, ("text-color", theme.readable("colors.text", field)),
+                       ("placeholder-color", theme.readable("colors.muted", field))]),
             ("num-rows, num-filtered-rows, textbox-num-sep, case-indicator", [*plain, ("text-color", muted)]),
             ("textbox", [*plain, ("text-color", text)]),
-            ("error-message", [("background-color", _backdrop(theme)), ("text-color", t("colors.error"))]),
-            ("scrollbar", [("background-color", "transparent"), ("handle-color", t("colors.border"))]),
+            ("error-message", [("background-color", _backdrop(theme)), ("text-color", urgent)]),
+            ("scrollbar", [("background-color", "transparent"), ("handle-color", line)]),
             ("element normal.normal, element alternate.normal, button", [*plain, ("text-color", text)]),
-            ("element normal.active, element alternate.active", [*plain, ("text-color", _highlight(theme))]),
-            ("element normal.urgent, element alternate.urgent", [*plain, ("text-color", t("colors.error"))]),
+            ("element normal.active, element alternate.active",
+             [*plain, ("text-color", theme.readable("colors.accent", t("colors.background")))]),
+            ("element normal.urgent, element alternate.urgent", [*plain, ("text-color", urgent)]),
             ("element selected.normal, element selected.active, button selected",
-             [("background-color", accent), ("text-color", on_accent)]),
-            ("element selected.urgent", [("background-color", t("colors.error")),
-                                         ("text-color", c.readable_on(t("colors.error")))]),
+             [("background-color", accent), ("text-color", theme.ink(accent))]),
+            ("element selected.urgent", [("background-color", error), ("text-color", theme.ink(error))]),
             ("element-text, element-icon", [*plain, ("text-color", "inherit")]),
             *self._shape(theme),
         ]
@@ -260,7 +259,7 @@ class Wofi(_Launcher):
     @staticmethod
     def style(theme: Theme) -> str:
         t = theme.get
-        radius, border = t("launcher.radius"), t("launcher.border_width")
+        radius, border, surface = t("launcher.radius"), t("launcher.border_width"), t("colors.surface")
         rgba = "rgba({}, {}, {}, {:g})".format(*c.rgb(t("colors.background")), t("launcher.opacity") or 1)
         window = [f"background-color: {rgba}", f"color: {t('colors.text')}", f"border-color: {t('colors.accent')}"]
         inner = []
@@ -273,8 +272,10 @@ class Wofi(_Launcher):
             ("*", [f'font-family: "{t("launcher.font")}"'] if t("launcher.font") else []),
             ("#window", window),
             ("#outer-box, #scroll, #inner-box, #expander-box", ["background-color: transparent"]),
-            ("#input", [f"background-color: {t('colors.surface')}", "background-image: none", f"color: {t('colors.text')}",
-                        f"caret-color: {t('colors.accent')}", f"border-color: {t('colors.border')}", "box-shadow: none", *inner]),
+            ("#input", [f"background-color: {surface}", "background-image: none",
+                        f"color: {theme.readable('colors.text', surface)}",
+                        f"caret-color: {theme.readable('colors.accent', surface, ratio=3)}",
+                        f"border-color: {t('colors.border')}", "box-shadow: none", *inner]),
             ("#input:focus", [f"border-color: {t('colors.accent')}"]),
             ("#entry", inner),
             ("#text", [f"color: {t('colors.text')}"]),
@@ -307,11 +308,12 @@ class Tofi(_Launcher):
     def config(theme: Theme) -> str:
         t = theme.get
         text, none = t("colors.text"), "#00000000"
+        accent, muted = (theme.readable(f"colors.{key}", t("colors.background")) for key in ("accent", "muted"))
         lines = [("background-color", _backdrop(theme)), ("border-color", t("colors.accent")),
-                 ("outline-color", t("colors.border")), ("text-color", text), ("prompt-color", _highlight(theme)),
-                 ("placeholder-color", t("colors.muted")), ("input-color", text), ("text-cursor-color", t("colors.accent")),
+                 ("outline-color", t("colors.border")), ("text-color", text), ("prompt-color", accent),
+                 ("placeholder-color", muted), ("input-color", text), ("text-cursor-color", accent),
                  ("text-cursor-background", t("colors.background")), ("default-result-color", text),
-                 ("alternate-result-color", text), ("selection-color", _highlight(theme)), ("selection-match-color", none),
+                 ("alternate-result-color", text), ("selection-color", accent), ("selection-match-color", none),
                  *((f"{part}-background", none) for part in ("prompt", "placeholder", "input", "default-result",
                                                              "alternate-result", "selection"))]
         shape = []

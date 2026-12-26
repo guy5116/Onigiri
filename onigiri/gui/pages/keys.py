@@ -54,9 +54,8 @@ class PAGE(Page):
         self._parts: list[tuple[Gtk.Widget, list[tuple[Gtk.Widget, Bind]]]] = []
         return tools, self._due, self._worth, self._list, self._none
 
-    def search(self) -> bool:
+    def search(self) -> None:
         self._search.grab_focus()
-        return True
 
     # ---- the list
     def refresh(self) -> None:
@@ -226,6 +225,7 @@ class KeyDialog(Adw.Dialog):
         view.add_bottom_bar(bottom)
         self.set_child(view)
         self.connect("closed", lambda _: self.stop_capture())
+        dialogs.let_go(self, self.window.jobs)
         self.check()
         self.present(self.window)
 

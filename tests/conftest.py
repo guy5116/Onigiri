@@ -3,21 +3,28 @@
 ONIGIRI_SANDBOX makes the Runner skip every command with an effect and keeps desktop settings in memory.
 """
 
+import atexit
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from onigiri.ctx import Ctx
 
-os.environ["ONIGIRI_SANDBOX"] = "1"  # also for anything started outside the fixture
+FOLDERS = {"XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share", "XDG_STATE_HOME": ".local/state",
+           "XDG_CACHE_HOME": ".cache"}
+# Also for what runs outside the fixture, or after a test has undone it: that must not reach the real home either
+NOBODY = Path(tempfile.mkdtemp(prefix="onigiri-tests-"))
+atexit.register(shutil.rmtree, NOBODY, ignore_errors=True)
+os.environ |= {"ONIGIRI_SANDBOX": "1", "HOME": str(NOBODY), **{name: str(NOBODY / folder) for name, folder in FOLDERS.items()}}
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch) -> Path:
     home = tmp_path / "home"
-    for name, folder in {"XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share", "XDG_STATE_HOME": ".local/state",
-                         "XDG_CACHE_HOME": ".cache"}.items():
+    for name, folder in FOLDERS.items():
         (home / folder).mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv(name, str(home / folder))
     monkeypatch.setenv("HOME", str(home))
