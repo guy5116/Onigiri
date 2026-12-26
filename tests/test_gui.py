@@ -403,6 +403,8 @@ class Driver:
     def __init__(self, window):
         self.window, self.ctx = window, window.ctx
         self.home = window.ctx.home
+        notice = window.toast  # on a busy computer it would be gone before all is quiet and the test looks for it
+        window.toast = lambda text, words="", action=None, seconds=5: notice(text, words, action, 0)
 
     @staticmethod
     def widgets(root):
@@ -1401,7 +1403,7 @@ def play(name: str) -> int:
                     waiting.update({"for": next(steps), "since": time.monotonic()})
                 else:
                     late = time.monotonic() - waiting["since"] > STEP_SECONDS
-                    assert not late, f"waited in vain at line {steps.gi_frame.f_lineno}:\n{driver.texts()}"
+                    assert not late, f"{driver.texts()}\nwaited in vain at line {steps.gi_frame.f_lineno}"
                 GLib.timeout_add(15, step)  # not a timer that repeats: looking may take longer, and the window would starve
             except StopIteration:
                 finish(0)

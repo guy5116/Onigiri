@@ -177,7 +177,8 @@ class Boot:
         pkexec = self.ctx.runner.which("pkexec")
         if not pkexec:
             raise _not_started("pkexec is not installed, so nobody can ask for your password", "Install polkit.")
-        argv = [pkexec, str(HELPER), action, *args]
+        silent = ["--disable-internal-agent"] if _in_background() else []
+        argv = [pkexec, *silent, str(HELPER), action, *args]
         self.ctx.runner.log.append(tuple(argv))
         return self._talk(argv, action, json.dumps(request or {"version": 1}).encode())
 
@@ -232,24 +233,25 @@ class Boot:
         pkexec has its own way to ask there, but with polkit 127 and 128 it refuses the right password (polkit issue 686), and a
         text screen is where people end up when the desktop does not start.
         """
-        program = self.ctx.runner.which("pkttyagent")
-        try:
-            terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
-        except OSError:
-            program = None
-        if not program:
+        program, terminal = self.ctx.runner.which("pkttyagent"), None
+        if program and not _in_background():
+            with contextlib.suppress(OSError):
+                terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        if terminal is None:
             yield
             return
-        agent = None
+        # Without setpriv it would go on asking if this program is killed, and take the next line for a wrong password
+        leash = self.ctx.runner.which("setpriv")
+        argv = [*([leash, "--pdeathsig", "TERM"] if leash else []), program, "--process", str(os.getpid()), "--fallback"]
+        agent = state = None
         try:
             ready, write = os.pipe()
             try:
                 with contextlib.suppress(termios.error):
                     state = termios.tcgetattr(terminal)
                 with contextlib.suppress(OSError):
-                    agent = subprocess.Popen([program, "--process", str(os.getpid()), "--notify-fd", str(write), "--fallback"],
-                                             pass_fds=[write], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL)
+                    agent = subprocess.Popen([*argv, "--notify-fd", str(write)], pass_fds=[write], stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 os.close(write)
                 if agent:
                     select.select([ready], [], [], 10)  # it closes its end once it is known to polkit, or if it gives up
@@ -265,8 +267,10 @@ class Boot:
                 except subprocess.TimeoutExpired:
                     agent.kill()
                     agent.wait()
-                if asked:
-                    with contextlib.suppress(termios.error, NameError):  # it may have been ended in the middle of the question
+                # It may have been ended in the middle of the question. From the background (Ctrl+Z and bg meanwhile) this would
+                # stop the whole program
+                if asked and state and not _in_background():
+                    with contextlib.suppress(termios.error):
                         termios.tcsetattr(terminal, termios.TCSANOW, state)
             os.close(terminal)
 
@@ -284,12 +288,14 @@ class Boot:
             said = next((line.strip() for line in reversed(complaint.splitlines())
                          if line.strip() and "incident has been reported" not in line), "")
             if "No authentication agent" in complaint or "textual authentication agent" in complaint:
-                why, hint = "nobody could ask for your password", ("Start this from a terminal, or start a polkit agent with your "
-                                                                   "session.")
+                why, hint = "nobody could ask for your password", ("Start this in the foreground of a terminal, or start a polkit "
+                                                                   "agent with your session.")
             elif "Not authorized" in complaint:
-                why, hint = "the password was wrong, or this account may not do it", "Try again."
-            elif "authority" in complaint.lower():
-                why, hint = "polkit, which asks for the password, is not running", "See: systemctl status polkit"
+                why, hint = "the password was not accepted, or this account may not do it", (
+                    "Try again. After three failed tries, also with sudo, most systems refuse the right password for ten minutes: "
+                    "then wait that long.")
+            elif "authority" in complaint.lower() or "PolicyKit1" in complaint:
+                why, hint = "polkit, which asks for the password, is not running", "'systemctl status polkit' says why."
             else:
                 why, hint = "the system did not allow it", _plain(said, 300)
             if action == "undo":
@@ -370,6 +376,21 @@ class Boot:
         self.progress("Starting the boot menu in a virtual machine")
         look = {"settings": part["settings"], "files": {name: base64.b64decode(data) for name, data in part["files"].items()}}
         return vm.shoot(self.ctx, look, self._preview_file("menu-vm.png"), seconds=seconds)
+
+
+def _in_background() -> bool:
+    """Started with "&", or by a script that has ended. A question in the terminal would stop this whole program, the window as
+    well, or be answered with nothing, which counts as a wrong password."""
+    try:
+        terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        return os.tcgetpgrp(terminal) != os.getpgrp()
+    except OSError:
+        return True
+    finally:
+        os.close(terminal)
 
 
 def _pack(files: Mapping[str, bytes]) -> dict[str, str]:

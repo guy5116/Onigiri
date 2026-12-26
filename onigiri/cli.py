@@ -698,20 +698,21 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
     boot = Boot(ctx, progress)
     parts = [p for p in ("menu", "splash") if getattr(args, "part", "both") in (p, "both")]
     unsupported = boot.supported()
+    if args.action == "status" and getattr(args, "json", False):
+        say(json.dumps(boot.status(), indent=1))
+        return 0
     if args.action == "status":
         for part, why in unsupported.items():
             say(f"{part:<8} {out.good('supported') if not why else out.dim(why)}")
         problem = boot.helper_problem()
         say(f"helper   {out.good('installed') if not problem else problem}")
         if not args.full:
-            say(out.dim("Whether the boot files are in order: onigiri boot status --full"))
+            if not problem:
+                say(out.dim("Whether the boot files are in order: onigiri boot status --full"))
             return 0
         answer = boot.status()
         if answer.get("sandbox"):
             return finished(answer, "")
-        if args.json:
-            say(json.dumps(answer, indent=1))
-            return 0
         say("")
         code = boot_words(answer)
         if (answer.get("splash") or {}).get("all_kernels"):
@@ -906,7 +907,7 @@ def build_parser() -> argparse.ArgumentParser:
     boot = group("boot", cmd_boot, "boot menu and splash (needs the helper, asks for your password)", action="status", full=False)
     sub = boot.add_parser("status", help="what is supported here")
     sub.add_argument("--full", action="store_true", help="look at the boot files too (asks for your password)")
-    sub.add_argument("--json", action="store_true", help="with --full: everything the helper found, for programs")
+    sub.add_argument("--json", action="store_true", help="everything that --full finds, for programs")
     for name, help in (("preview", "draw it, no password needed"), ("check", "all checks, no changes"), ("install", "use it")):
         sub = boot.add_parser(name, help=help)
         sub.add_argument("--theme")

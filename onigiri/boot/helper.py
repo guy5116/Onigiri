@@ -1778,6 +1778,7 @@ class Kernel:
     in_menu: bool
     healthy: bool  # its boot files check out
     themed: bool | None  # has Onigiri's splash; None: the boot image cannot be read
+    limited: bool = False  # has Onigiri's time limits, perhaps without the splash
 
 
 @dataclass(frozen=True)
@@ -1892,7 +1893,7 @@ class SplashChange:
         if not self.installing:
             # A kernel without an entry here may well start from another partition. Its files cannot be judged, nor put back
             damaged = [k for k in self.kernels if not k.healthy and (k.in_menu or not self.report.elsewhere)]
-            self.todo = damaged + [k for k in self.kernels if k not in damaged and k.themed]
+            self.todo = damaged + [k for k in self.kernels if k not in damaged and (k.themed or k.limited)]
             known = {k.name for k in self.kernels}
             left = [name for name in themed_images(self.sys, self.esp, self.entries) if name not in known]
             if left:
@@ -2351,7 +2352,8 @@ def find_kernels(system: System, esp: str, entries: list[Entry], report: Report)
         content = boot_image_content(system, f"{folder}/initramfs") if system.is_file(f"{folder}/initramfs") else None
         found.append(Kernel(name, version, folder, version == release, _in_menu(entries, f"/{machine}/{name}/initramfs"),
                             content is not None and not any(path.startswith(folder + "/") for path in report.damaged),
-                            None if content is None else f"{THEME[1:]}/onigiri.script" in content))
+                            None if content is None else f"{THEME[1:]}/onigiri.script" in content,
+                            not content.isdisjoint(path[1:] for path in LIMITS.values()) if content else False))
     return found
 
 
@@ -2445,7 +2447,7 @@ class Helper:
         files, conf = BootFiles(self.sys, esp), self.sys.read(f"{esp}/limine.conf") or b""
         report = files.report(conf, snapshots=False)
         if not report.failed:
-            if "changed" in reply and "estart" not in reply["message"] and not report.unchecked:
+            if "changed" in reply and not report.unchecked:
                 reply["message"] += " All boot files check out, it is safe to restart."
             return
         if self._starts(files, conf, report):

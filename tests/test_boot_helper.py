@@ -1137,6 +1137,17 @@ def test_undo_takes_the_limits_out_of_the_new_image_too(machine):
     assert not inside() and not any(machine.is_file(path) for path in h.LIMITS.values())
 
 
+def test_limits_alone_are_taken_out_of_the_image_too(machine):
+    """Somebody changed the splash by hand, as the last way in RECOVERY.md says, and used undo after that."""
+    good(machine, "install", {"splash": splash()})
+    write(machine.root, h.PLYMOUTH_CONF, h.with_theme(machine.read(h.PLYMOUTH_CONF), "spinner"))
+    machine.tool(("limine-mkinitcpio", MAIN))
+    content = h.boot_image_content(machine, f"{FOLDER}/{MAIN}/initramfs")
+    assert f"{h.THEME[1:]}/onigiri.script" not in content and any(name.endswith("onigiri.conf") for name in content)
+    good(machine, "undo")
+    assert not any(name.endswith("onigiri.conf") for name in h.boot_image_content(machine, f"{FOLDER}/{MAIN}/initramfs"))
+
+
 @pytest.mark.parametrize("name, words", [("SIGINT", "Ctrl+C"), ("SIGHUP", "terminal was closed"), ("SIGTERM", "by the system")])
 def test_who_stopped_it_is_said_in_plain_words(machine, name, words):
     def stop(number, argv):
@@ -1148,7 +1159,7 @@ def test_who_stopped_it_is_said_in_plain_words(machine, name, words):
 
 def test_a_change_says_whether_it_is_safe_to_restart(machine):
     assert "safe to restart" in good(machine, "install", {"menu": menu()})["message"]
-    assert "Restart" in good(machine, "install", {"splash": splash()})["message"]
+    assert "safe to restart" in good(machine, "install", {"splash": splash()})["message"]
     assert "safe to restart" in good(machine, "undo")["message"]
     assert "restart" not in good(machine, "check", BOTH)["message"]
 

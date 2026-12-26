@@ -522,7 +522,8 @@ class PAGE(Page):
         rows.append(dialogs.row("Splash", splash.get("problem") or splash.get("theme") or "None"))
         kernels = [kernel for kernel in splash.get("kernels") or [] if isinstance(kernel, dict)]
         for kernel in kernels:
-            state = "has the Onigiri splash" if kernel.get("onigiri") else "has the splash from before"
+            state = {True: "has the Onigiri splash", False: "has the splash from before"}.get(kernel.get("onigiri"),
+                                                                                                   "its boot image cannot be read")
             running = ", running now" if kernel.get("running") else ""
             if kernel.get("healthy") is False:
                 warnings.append(f"the boot image of {kernel.get('name', 'a kernel')} is damaged")

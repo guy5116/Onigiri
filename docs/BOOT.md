@@ -73,9 +73,10 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
 - **You have only one kernel.** Then there is no second entry to fall back to. Onigiri points it out. Installing `linux-lts` is worth
   it, with or without Onigiri.
 - **A graphics driver and the splash do not get along.** If the splash gets stuck while it is loaded, a time limit ends it after 20
-  to 35 seconds, and the start goes on in plain text. Two cases have no such limit: an encrypted disk whose splash gets stuck after
-  the password question is drawn, and boot images without systemd (`HOOKS` with `udev` and `encrypt` instead of `systemd` and
-  `sd-encrypt`). There the word `splash` has to be deleted in the menu for one start: step 2 of RECOVERY.md.
+  to 35 seconds, and once more later in the same start, so it can take a minute until you can log in. Three cases have no such limit,
+  all with an encrypted disk: a splash that gets stuck after the password question is drawn, a graphics driver that is not in the boot
+  image or is loaded late, and boot images without systemd (`HOOKS` with `udev` and `encrypt` instead of `systemd` and `sd-encrypt`).
+  There the word `splash` has to be deleted in the menu for one start: step 2 of RECOVERY.md.
 - **You turn on Secure Boot, config enrolling or unified images later.** Run `onigiri boot undo` first. If you forget it, `undo` still
   takes back the splash, but leaves a protected menu alone.
 

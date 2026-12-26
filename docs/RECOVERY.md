@@ -24,13 +24,14 @@ When it runs, do step 4. If it does not, or if there is no other kernel, go by w
 ## 2. The picture hangs, or the screen stays black
 
 - Wait one minute. A splash that gets stuck while it is loaded is ended by itself. Then the start goes on, or the question for your
-  disk password appears as plain text. What you typed before that is lost, so type it again.
+  disk password appears as plain text. What you typed before that is lost, so type it again. After
+  the password it can stand still for another 20 seconds.
 - **You cannot read the question for your disk password?** Press `Esc`. You get plain text instead of the picture. Type your
   password and press Enter.
 - **The picture reacts neither to `Esc` nor to typing?** With an encrypted disk it can get stuck in a way that nothing ends, for
-  example after the question is drawn. Do not wait any longer. Switch off, start again, mark your entry in the boot menu, and press `e`. In the line that begins with `cmdline:`
-  delete the word `splash`, then press `F10` (or Ctrl+X). This start then shows only text. It counts for this one time and changes
-  nothing for good.
+  example after the question is drawn. Do not wait any longer. Switch off, start again, mark your entry in the boot menu, and press
+  `e`. In the line that begins with `cmdline:` delete the word `splash`, then press `F10` (or Ctrl+X). This start then shows only
+  text. It counts for this one time and changes nothing for good.
 
 When the computer is running, do step 4. If no kernel starts this way either, go to step 6.
 
@@ -59,9 +60,12 @@ When the computer is running, open a terminal:
 
     onigiri boot undo
 
-If Onigiri itself does not work any more, or your password is refused although it is right, this does the same:
+If Onigiri itself does not work any more, this does the same:
 
     sudo /usr/lib/onigiri/boot-helper undo
+
+Your password is refused although it is right? After three failed tries most systems refuse it for ten minutes, also with `sudo`.
+Wait that long, then try again.
 
 Wait for the answer. It says when it is done and whether it is safe to restart. If it says that this is a snapshot, restart and
 pick one of the entries at the very top.

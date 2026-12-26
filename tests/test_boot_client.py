@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -389,7 +390,8 @@ def test_a_large_request_nobody_reads_does_not_block(talk):
     ("sys.exit(126)", True, "password was not given"),
     ("sys.exit(127)", True, "did not allow it"),
     ("print('Error: No authentication agent found.', file=sys.stderr); sys.exit(127)", True, "nobody could ask"),
-    ("print('Error: Not authorized\\n\\nThis incident has been reported.', file=sys.stderr); sys.exit(127)", True, "was wrong"),
+    ("print('Error: Not authorized\\n\\nThis incident has been reported.', file=sys.stderr); sys.exit(127)", True, "was not accepted"),
+    ("print('GDBus.Error: Could not activate org.freedesktop.PolicyKit1', file=sys.stderr); sys.exit(127)", True, "is not running"),
     ("print('Error getting authority: no connection', file=sys.stderr); sys.exit(127)", True, "is not running"),
     ("sys.exit(2)", True, "another version"),
     ("signal.signal(2, signal.SIG_DFL); os.kill(os.getpid(), 2)", True, "before anything was changed"),
@@ -464,7 +466,7 @@ def test_a_terminal_gets_somebody_who_asks_for_the_password(ctx, tmp_path, monke
         from onigiri.boot.client import Boot
         from onigiri.ctx import Ctx
         ctx = Ctx.from_env()
-        ctx.runner.which = lambda name: {str(program)!r}
+        ctx.runner.which = lambda name: {{"pkttyagent": {str(program)!r}}}.get(name)
         before = termios.tcgetattr(0)
         answer = Boot(ctx)._talk([sys.executable, "-c", "print('{{\\"ok\\": true}}')"], "undo", b"")
         assert answer["ok"] and termios.tcgetattr(0) == before
@@ -480,7 +482,54 @@ def test_a_terminal_gets_somebody_who_asks_for_the_password(ctx, tmp_path, monke
     os.close(terminal)
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0, said.decode()
     assert f"fine {pid}" in said.decode()
-    assert log.read_text().startswith(f"--process {pid} --notify-fd ") and "--fallback" in log.read_text()
+    assert log.read_text().startswith(f"--process {pid} --fallback --notify-fd ")
+
+
+@pytest.mark.skipif(not shutil.which("setpriv"), reason="needs setpriv")
+def test_in_the_background_the_terminal_is_left_alone(tmp_path):
+    """onigiri & : asking there, or only touching the settings of the terminal, would stop the whole program, window included.
+    And whoever asks for the password ends with Onigiri, however that ends."""
+    log, program = tmp_path / "log", tmp_path / "pkttyagent"
+    program.write_text(AGENT.format(python=sys.executable, log=str(log), quits=False).replace("time.sleep(60)", textwrap.dedent("""
+        with open(sys.argv[0] + ".pid", "w") as file:
+            file.write(str(os.getpid()))
+        time.sleep(60)""")))
+    program.chmod(0o755)
+    code = f"""if True:
+        import os, signal, sys, time
+        from onigiri.boot import client
+        from onigiri.ctx import Ctx
+        ctx = Ctx.from_env()
+        ctx.runner.which = lambda name: {{"pkttyagent": {str(program)!r}, "setpriv": {shutil.which("setpriv")!r}}}.get(name)
+        talk = lambda code: client.Boot(ctx)._talk([sys.executable, "-c", code], "undo", b"")
+        child = os.fork()
+        if child == 0:
+            os.setpgid(0, 0)
+            os._exit(0 if client._in_background() and talk("print('{{\\"ok\\": true}}')")["ok"] else 1)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            found, status = os.waitpid(child, os.WNOHANG | os.WUNTRACED)
+            if found:
+                break
+            time.sleep(0.05)
+        assert found and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+        assert not os.path.exists({str(log)!r}) and not client._in_background()
+        talk("import os, signal; os.kill({{}}, signal.SIGKILL)".format(os.getpid()))
+    """
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, "-c", code])
+    said = b""
+    with contextlib.suppress(OSError):
+        while piece := os.read(terminal, 4096):
+            said += piece
+    os.close(terminal)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL, said.decode()
+    agent = Path(f"{program}.pid")
+    deadline = time.monotonic() + 10
+    while agent.exists() and Path(f"/proc/{agent.read_text()}").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not agent.exists() or not Path(f"/proc/{agent.read_text()}").exists(), "it went on asking"
 
 
 def test_a_broken_listener_does_not_stop_the_conversation(ctx, talk, monkeypatch):

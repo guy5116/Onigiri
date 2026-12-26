@@ -348,12 +348,14 @@ SOUND = {"menu": {"problem": None, "look": "onigiri"}, "damaged": [], "starts": 
     ({"starts": None, "menu": {"problem": "limine.conf is missing"}}, 1, "says nothing about the next start"),
     ({"menu": None, "splash": None, "starts": None}, 1, "says nothing about the next start"),
 ])
-def test_boot_status_says_whether_to_restart(home, capsys, helper, change, code, words):
+def test_boot_status_says_whether_to_restart(home, capsys, helper, monkeypatch, change, code, words):
     helper["status"] = SOUND | change
     found, said, _ = run(capsys, "boot", "status", "--full")
     assert found == code and words in said and ("safe to restart" in said) is (code == 0)
-    assert json.loads(run(capsys, "boot", "status", "--full", "--json")[1].split("--full\n")[-1].split("installed\n")[-1])["ok"]
+    assert json.loads(run(capsys, "boot", "status", "--full", "--json")[1])["ok"]
     assert "--full" in run(capsys, "boot", "status")[1], "without it nobody has looked at the boot files"
+    monkeypatch.setattr("onigiri.boot.client.Boot.helper_problem", lambda self: "The boot helper is not installed.")
+    assert "--full" not in run(capsys, "boot", "status")[1], "that cannot work yet"
 
 
 def test_boot_commands_say_what_comes_next(home, capsys, helper, mine):
