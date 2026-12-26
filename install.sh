@@ -26,7 +26,7 @@ if [ "${1:-}" = --uninstall ]; then
 fi
 [ $# = 0 ] || { echo "usage: ./install.sh [--uninstall]" >&2; exit 1; }
 
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Onigiri needs Python 3.11 or newer." >&2; exit 1; }
+python3 -P -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Onigiri needs Python 3.11 or newer." >&2; exit 1; }
 if [ -e "$bin" ] && ! grep -q 'onigiri' "$bin"; then echo "$bin already exists and is something else." >&2; exit 1; fi
 
 rm -rf "${app:?}.new"; mkdir -p "$app.new" "$(dirname "$bin")" "$(dirname "$desktop")" "$(dirname "$icon")"
@@ -34,7 +34,7 @@ cp -r "$here/onigiri" "$here/packaging" "$here/docs" "$app.new/"
 find "$app.new" -name __pycache__ -type d -prune -exec rm -rf {} +
 # A script of its own instead of `python3 -m onigiri`, which would also load modules from the folder you happen to be in
 printf '%s\n' 'import sys' 'from onigiri.cli import main' 'sys.exit(main())' > "$app.new/run.py"
-python3 -m compileall -q "$app.new/onigiri"
+python3 -P -m compileall -q "$app.new/onigiri"
 rm -rf "${app:?}.old"; [ ! -d "$app" ] || mv "$app" "$app.old"
 mv "$app.new" "$app"; rm -rf "${app:?}.old"
 
@@ -42,7 +42,7 @@ single=${app//"'"/"'\\''"}
 printf '%s\n' '#!/bin/sh' '# starts onigiri; installed by install.sh' "exec python3 '$single/run.py' \"\$@\"" > "$bin.tmp"
 chmod 755 "$bin.tmp"; mv "$bin.tmp" "$bin"
 # in Exec= a path has to be quoted twice: for the file, and for whoever splits it into words
-python3 - "$bin" "$here/packaging/io.github.guy5116.onigiri.desktop" "$desktop" <<'PYTHON'
+python3 -P - "$bin" "$here/packaging/io.github.guy5116.onigiri.desktop" "$desktop" <<'PYTHON'
 import re, sys
 program, source, target = sys.argv[1:]
 quoted = '"' + re.sub(r'([\\"`$])', r"\\\1", program).replace("\\", "\\\\").replace("%", "%%") + '"'
@@ -54,6 +54,6 @@ if command -v fish >/dev/null; then mkdir -p "$(dirname "$completions")"; "$bin"
 
 echo "Onigiri is installed. Nothing on your desktop has changed yet."
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Add ~/.local/bin to your PATH to start it by name.";; esac
-python3 -c 'import PIL' 2>/dev/null || echo "For colours from pictures: sudo pacman -S python-pillow"
-python3 -c 'import gi; gi.require_version("Adw", "1")' 2>/dev/null || echo "For the window: sudo pacman -S python-gobject gtk4 libadwaita"
+python3 -P -c 'import PIL' 2>/dev/null || echo "For colours from pictures: sudo pacman -S python-pillow"
+python3 -P -c 'import gi; gi.require_version("Adw", "1")' 2>/dev/null || echo "For the window: sudo pacman -S python-gobject gtk4 libadwaita"
 echo "Start with: onigiri      or: onigiri list"
