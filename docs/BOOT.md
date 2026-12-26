@@ -61,8 +61,8 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
 4. **Change.** No restart, sleep or switching off meanwhile. Each file is written next to the old one, checked, and swapped in.
 5. **Check.** Every file that an entry points to has to be there and match its checksum. The new boot image has to contain what the
    old one and the trial had.
-6. **Back, if anything is wrong.** An error, a full disk, Ctrl+C, a closed window: the old files return, byte for byte, and you are
-   told whether it is safe to restart. If something could not be put back, the answer says so and keeps the copies.
+6. **Back, if anything is wrong.** An error, a full disk, Ctrl+C, a closed terminal: the old files return, byte for byte, and you
+   are told whether it is safe to restart. (If Onigiri's own window is ended meanwhile, the change is finished instead.) If something could not be put back, the answer says so and keeps the copies.
 
 ## What could still go wrong
 
@@ -72,8 +72,10 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
   before is already safe on the partition by then: step 5 of RECOVERY.md.
 - **You have only one kernel.** Then there is no second entry to fall back to. Onigiri points it out. Installing `linux-lts` is worth
   it, with or without Onigiri.
-- **A graphics driver and the splash do not get along.** The time limits let the start go on, and the word `splash` can be deleted in
-  the menu for one start.
+- **A graphics driver and the splash do not get along.** If the splash gets stuck while it is loaded, a time limit ends it after 20
+  to 35 seconds, and the start goes on in plain text. Two cases have no such limit: an encrypted disk whose splash gets stuck after
+  the password question is drawn, and boot images without systemd (`HOOKS` with `udev` and `encrypt` instead of `systemd` and
+  `sd-encrypt`). There the word `splash` has to be deleted in the menu for one start: step 2 of RECOVERY.md.
 - **You turn on Secure Boot, config enrolling or unified images later.** Run `onigiri boot undo` first. If you forget it, `undo` still
   takes back the splash, but leaves a protected menu alone.
 
@@ -82,7 +84,7 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
 The helper runs as root, so the question is what a program that runs as *you* could do with it.
 
 - **It cannot start it quietly.** Every command needs an administrator's password. Only `status`, which reads no input and changes
-  nothing, is remembered for a few minutes.
+  nothing, is remembered for a few minutes while the window is open.
 - **It cannot hand over anything clever.** A request is JSON with colours, numbers and pictures: no paths, no scripts, no commands.
   Unknown names are refused. Every value has a narrow pattern, so a line break or a `/` cannot sneak a new entry into `limine.conf`.
 - **Pictures are taken apart.** They are decoded by the boot loader and by a program that runs as root before your disk is even

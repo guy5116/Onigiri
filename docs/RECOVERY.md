@@ -23,16 +23,18 @@ When it runs, do step 4. If it does not, or if there is no other kernel, go by w
 
 ## 2. The picture hangs, or the screen stays black
 
-- Wait one minute. A stuck splash is ended by itself, and the start goes on.
+- Wait one minute. A splash that gets stuck while it is loaded is ended by itself. Then the start goes on, or the question for your
+  disk password appears as plain text. What you typed before that is lost, so type it again.
 - **You cannot read the question for your disk password?** Press `Esc`. You get plain text instead of the picture. Type your
   password and press Enter.
-- Still nothing? Switch off, start again, mark your entry in the boot menu, and press `e`. In the line that begins with `cmdline:`
+- **The picture reacts neither to `Esc` nor to typing?** With an encrypted disk it can get stuck in a way that nothing ends, for
+  example after the question is drawn. Do not wait any longer. Switch off, start again, mark your entry in the boot menu, and press `e`. In the line that begins with `cmdline:`
   delete the word `splash`, then press `F10` (or Ctrl+X). This start then shows only text. It counts for this one time and changes
   nothing for good.
 
 When the computer is running, do step 4. If no kernel starts this way either, go to step 6.
 
-If it hangs while switching off, wait one minute, then hold the power button.
+If it hangs while switching off, wait two minutes. If the computer is still on then, hold the power button.
 
 ## 3. A message with "PANIC"
 
@@ -57,7 +59,7 @@ When the computer is running, open a terminal:
 
     onigiri boot undo
 
-If Onigiri itself does not work any more, this does the same:
+If Onigiri itself does not work any more, or your password is refused although it is right, this does the same:
 
     sudo /usr/lib/onigiri/boot-helper undo
 
@@ -187,6 +189,6 @@ It still does not start? Take a photo of the message and ask in the forum of you
 - A start from a snapshot is fine to look around and to copy files.
 - After you see "DO NOT RESTART YET", leave the computer on and do step 4. The message also says where copies of the old files
   are.
-- Not sure? `onigiri boot status --full` only looks. An empty list behind `"damaged"` means that all boot files check out.
+- Not sure? `onigiri boot status --full` only looks, and says at the end whether it is safe to restart.
 - A file `FSCK0000.REC` on the boot partition is a leftover of the repair with `fsck.fat`. You can delete it when everything
   works.

@@ -3,9 +3,11 @@
 Whatever is drawn here has to pass the checks of the real helper, so most tests end by asking it.
 """
 
+import contextlib
 import io
 import json
 import os
+import pty
 import random
 import shutil
 import signal
@@ -386,7 +388,9 @@ def test_a_large_request_nobody_reads_does_not_block(talk):
 @pytest.mark.parametrize("code, safe, words", [
     ("sys.exit(126)", True, "password was not given"),
     ("sys.exit(127)", True, "did not allow it"),
-    ("print('No authentication agent found.', file=sys.stderr); sys.exit(127)", True, "did not allow it"),
+    ("print('Error: No authentication agent found.', file=sys.stderr); sys.exit(127)", True, "nobody could ask"),
+    ("print('Error: Not authorized\\n\\nThis incident has been reported.', file=sys.stderr); sys.exit(127)", True, "was wrong"),
+    ("print('Error getting authority: no connection', file=sys.stderr); sys.exit(127)", True, "is not running"),
     ("sys.exit(2)", True, "another version"),
     ("signal.signal(2, signal.SIG_DFL); os.kill(os.getpid(), 2)", True, "before anything was changed"),
     ("sys.exit(1)", None, "BEFORE YOU RESTART"),
@@ -421,6 +425,62 @@ def test_ctrl_c_waits_for_the_helper(talk):
     assert talk("say(progress='writing'); time.sleep(1.2); say(ok=True, message='done')")["message"] == "done"
     assert talk.heard[0] == "writing" and "Not stopping" in talk.heard[1]
     assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_ctrl_c_at_the_password_is_silent(talk):
+    """The helper has not started yet, so there is nothing to wait for."""
+    threading.Timer(0.4, os.kill, (os.getpid(), signal.SIGINT)).start()
+    with pytest.raises(BootError, match="password was not given"):
+        talk("time.sleep(0.9); sys.exit(126)")
+    assert talk.heard == []
+
+
+def test_undo_names_the_way_without_polkit(talk):
+    """polkit refuses the right password on a text screen in some versions, and that is where people need undo."""
+    with pytest.raises(BootError) as caught:
+        talk("sys.exit(127)", action="undo")
+    assert "sudo /usr/lib/onigiri/boot-helper undo" in caught.value.hint
+
+
+AGENT = """#!{python}
+import os, sys, time
+with open({log!r}, "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+if {quits}:
+    sys.exit(1)
+os.close(int(sys.argv[sys.argv.index("--notify-fd") + 1]))
+time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("quits", [False, True])
+def test_a_terminal_gets_somebody_who_asks_for_the_password(ctx, tmp_path, monkeypatch, quits):
+    """On a terminal of its own, because the test itself may have none."""
+    log, program = tmp_path / "log", tmp_path / "pkttyagent"
+    program.write_text(AGENT.format(python=sys.executable, log=str(log), quits=quits))
+    program.chmod(0o755)
+    code = f"""if True:
+        import os, sys, termios
+        from onigiri.boot.client import Boot
+        from onigiri.ctx import Ctx
+        ctx = Ctx.from_env()
+        ctx.runner.which = lambda name: {str(program)!r}
+        before = termios.tcgetattr(0)
+        answer = Boot(ctx)._talk([sys.executable, "-c", "print('{{\\"ok\\": true}}')"], "undo", b"")
+        assert answer["ok"] and termios.tcgetattr(0) == before
+        os.write(1, b"fine %d" % os.getpid())
+    """
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, "-c", code])
+    said = b""
+    with contextlib.suppress(OSError):  # the end of a terminal
+        while piece := os.read(terminal, 4096):
+            said += piece
+    os.close(terminal)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0, said.decode()
+    assert f"fine {pid}" in said.decode()
+    assert log.read_text().startswith(f"--process {pid} --notify-fd ") and "--fallback" in log.read_text()
 
 
 def test_a_broken_listener_does_not_stop_the_conversation(ctx, talk, monkeypatch):

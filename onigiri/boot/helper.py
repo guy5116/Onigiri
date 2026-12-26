@@ -367,7 +367,8 @@ class System:
     def checkpoint(self) -> None:
         """Somebody pressed Ctrl+C, closed the terminal or ended the session: stop here, between two steps."""
         if self.stopped:
-            raise Refused(f"stopped by {self.stopped}")
+            raise Refused({"SIGINT": "stopped with Ctrl+C", "SIGHUP": "the terminal was closed"}.get(
+                self.stopped, f"stopped by the system ({self.stopped})"))
 
 
 # ---------------------------------------------------------------------------------------------------- pictures and fonts
@@ -1050,13 +1051,17 @@ def digest(files: dict[str, bytes]) -> str:
 # the splash has not read about 19 KB of its messages.
 LIMIT_LOAD = f"""\
 # {HEADER}
-# A splash that hangs while it is loaded would stop the start for good, before the disk password is asked: end it. Without its
-# pid file, systemd asks for the password on the text screen.
+# A splash that hangs while it is loaded would stop the start for good, before the disk password is asked: end it. It is loaded
+# once the graphics driver is there, long after "plymouth show-splash" has answered. So wait for the devices, then ask for a sign
+# of life. When it is ended, systemd removes the pid file, and then asks for the password on the text screen.
 [Service]
+PIDFile=/run/plymouth/pid
+ExecStartPost=-/usr/bin/udevadm settle --timeout=10
+ExecStartPost=-/usr/bin/plymouth --ping
+ExecStartPost=-/usr/bin/plymouth --ping
 TimeoutStartSec=20
 TimeoutStopSec=2
 SendSIGKILL=yes
-ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || rm -f /run/plymouth/pid'
 """
 LIMIT_START = f"""\
 # {HEADER}
@@ -1758,7 +1763,7 @@ class MenuChange:
             return "The boot menu looks like this already." if self.themed else "The boot menu does not have a look from Onigiri."
         if self.themed:
             return ("The boot menu has its new look. Some of its entries lead to another partition, which was not checked."
-                    if self.report.unchecked else "The boot menu has its new look, and all boot files check out.")
+                    if self.report.unchecked else "The boot menu has its new look.")
         return ("The look of Onigiri is gone. There was no copy of the old one, so the menu is plain now." if self.lost_original
                 else "The previous look of the boot menu is back.")
 
@@ -2020,6 +2025,7 @@ class SplashChange:
             self._install_theme()
         else:
             self._select(self.target)
+            self._remove_limits()  # before the image is built, or they would live on in there
         for path in ("/etc/plymouth", THEMES, "/etc/systemd/system"):
             self.sys.sync(path)  # on the disk before a boot image that relies on it
         for kernel in self.todo:
@@ -2138,15 +2144,17 @@ class SplashChange:
         lacking = sorted(needed - content)
         if lacking:
             raise Refused(f"the new boot image of {kernel.name} lacks {', '.join(lacking[:5])}")
-        if not self.installing and f"{THEME[1:]}/onigiri.script" in content:
+        if not self.installing and content & {f"{THEME[1:]}/onigiri.script", *(path[1:] for path in LIMITS.values())}:
             raise Refused(f"the boot image of {kernel.name} still has Onigiri's splash")
 
-    def _remove_theme(self) -> None:
-        self.sys.checkpoint()
+    def _remove_limits(self) -> None:
         for path in LIMITS.values():
             self.sys.remove(path)
             self.sys.remove_if_empty(os.path.dirname(path))
         self._reload()
+
+    def _remove_theme(self) -> None:
+        self.sys.checkpoint()
         replace_tree(self.sys, THEME, None)
         self.sys.remove(f"{STATE}/state.json")
         self.sys.remove(f"{STATE}/original/plymouthd.conf")
@@ -2437,8 +2445,10 @@ class Helper:
         files, conf = BootFiles(self.sys, esp), self.sys.read(f"{esp}/limine.conf") or b""
         report = files.report(conf, snapshots=False)
         if not report.failed:
+            if "changed" in reply and "estart" not in reply["message"] and not report.unchecked:
+                reply["message"] += " All boot files check out, it is safe to restart."
             return
-        if report.good and not files.not_enrolled(conf) and not any(f"/{machine_id(self.sys)}/" in p for p in report.damaged):
+        if self._starts(files, conf, report):
             why = f"An entry of the boot menu does not work: {report.failed[0]}."  # none of this system's kernels
         else:
             why = f"Do not restart yet, a boot file is damaged. {report.failed[0]}"
@@ -2446,6 +2456,11 @@ class Helper:
             reply["hint"] = f"{reply.get('hint', '')} {why}".strip()
         if reply["ok"]:
             reply["warnings"] = [*reply.get("warnings", ()), why]
+
+    def _starts(self, files: BootFiles, conf: bytes, report: Report) -> bool:
+        """Do the kernels of this system start? An old entry of something else may be dead for years."""
+        ours = f"/{machine_id(self.sys)}/"
+        return bool(report.good) and not files.not_enrolled(conf) and not any(ours in path for path in report.damaged)
 
     def _answer(self, command: str, argument: str, raw: bytes) -> dict[str, Any]:
         try:
@@ -2647,7 +2662,8 @@ class Helper:
         menu: dict[str, Any] = {"problem": None, "look": "unknown", "settings": {}}
         splash: dict[str, Any] = {"problem": None, "theme": _theme_in(self.sys.text(PLYMOUTH_CONF)), "kernels": [],
                                   "all_kernels": False}
-        reply: dict[str, Any] = {"version": PROTOCOL, "menu": menu, "splash": splash, "damaged": [], "in_place": in_place,
+        reply: dict[str, Any] = {"version": PROTOCOL, "menu": menu, "splash": splash, "damaged": [], "starts": None,
+                                 "in_place": in_place,
                                  "backups": self._backups()}
         reply["busy"] = self.sys.locked(LOCK)
         reply["interrupted"] = self.sys.is_file(f"{STATE}/changing") and not reply["busy"]  # the power went out in the middle
@@ -2680,8 +2696,9 @@ class Helper:
 
     def _boot_state(self, esp: str, reply: dict[str, Any]) -> None:
         data = self.sys.read(f"{esp}/limine.conf") or b""
-        report = BootFiles(self.sys, esp).report(data, snapshots=False)
-        reply["damaged"] = report.failed
+        files = BootFiles(self.sys, esp)
+        report = files.report(data, snapshots=False)
+        reply["damaged"], reply["starts"] = report.failed, not report.failed or self._starts(files, data, report)
         if not self.sys.available("pacman", "lsinitcpio"):
             return
         entries = without_hashes(read_entries(data))

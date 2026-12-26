@@ -14,11 +14,14 @@ import json
 import os
 import queue
 import re
+import select
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import tempfile
+import termios
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -36,7 +39,9 @@ PARTS = ("menu", "splash")
 CHANGES = ("install", "undo", "restore")  # the actions after which it matters whether the computer still starts
 KEEP_PREVIEWS = 4
 _DRAWING = threading.Lock()  # the window may ask for the next preview while one is being drawn
-_REPAIR = "Install it again: sudo packaging/install-boot-helper, or update the Onigiri package."
+_INSTALLER = Path(__file__).resolve().parents[2] / "packaging/install-boot-helper"
+INSTALL = f"sudo {shlex.quote(str(_INSTALLER)) if _INSTALLER.is_file() else 'packaging/install-boot-helper'}"
+_REPAIR = f"Install it again: {INSTALL}, or update the Onigiri package."
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 
@@ -50,6 +55,7 @@ class Boot:
     def __init__(self, ctx: Ctx, progress: Callable[[str], None] | None = None):
         self.ctx = ctx
         self.progress = progress or (lambda message: None)
+        self._heard = False  # the helper is at work
 
     # ---- is everything there
     def helper_problem(self) -> str | None:
@@ -66,7 +72,7 @@ class Boot:
                 return f"{HELPER} cannot be started. {_REPAIR}"
             installed = HELPER.read_bytes()
         except (FileNotFoundError, NotADirectoryError):
-            return "The boot helper is not installed. Install it with: sudo packaging/install-boot-helper"
+            return f"The boot helper is not installed. Install it with: {INSTALL}"
         except OSError as error:
             return f"{HELPER} cannot be read ({error.strerror}). {_REPAIR}"
         try:
@@ -184,7 +190,8 @@ class Boot:
         """
         answers: list[dict[str, Any]] = []
         news: queue.SimpleQueue[str] = queue.SimpleQueue()
-        with tempfile.TemporaryFile() as errors, self._patience():
+        self._heard = False
+        with tempfile.TemporaryFile() as errors, self._patience(), self._doorman():
             try:
                 process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
             except OSError as error:
@@ -192,6 +199,7 @@ class Boot:
             threading.Thread(target=_send, args=(process.stdin, payload), daemon=True).start()
             threading.Thread(target=_listen, args=(process, answers, news), daemon=True).start()
             for text in iter(news.get, ""):
+                self._heard = True
                 self._tell(text)
             errors.seek(0)
             complaint = errors.read(1 << 20).decode("utf-8", "replace")
@@ -211,11 +219,56 @@ class Boot:
             yield
             return
         message = "Not stopping half-way. Waiting for the helper to finish or to put everything back..."
-        before = signal.signal(signal.SIGINT, lambda number, frame: self._tell(message))
+        before = signal.signal(signal.SIGINT, lambda number, frame: self._tell(message) if self._heard else None)
         try:
             yield
         finally:
             signal.signal(signal.SIGINT, before or signal.SIG_DFL)
+
+    @contextlib.contextmanager
+    def _doorman(self) -> Iterator[None]:
+        """Somebody to ask for the password in this terminal, if no program of the desktop does.
+
+        pkexec has its own way to ask there, but with polkit 127 and 128 it refuses the right password (polkit issue 686), and a
+        text screen is where people end up when the desktop does not start.
+        """
+        program = self.ctx.runner.which("pkttyagent")
+        try:
+            terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        except OSError:
+            program = None
+        if not program:
+            yield
+            return
+        agent = None
+        try:
+            ready, write = os.pipe()
+            try:
+                with contextlib.suppress(termios.error):
+                    state = termios.tcgetattr(terminal)
+                with contextlib.suppress(OSError):
+                    agent = subprocess.Popen([program, "--process", str(os.getpid()), "--notify-fd", str(write), "--fallback"],
+                                             pass_fds=[write], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
+                os.close(write)
+                if agent:
+                    select.select([ready], [], [], 10)  # it closes its end once it is known to polkit, or if it gives up
+            finally:
+                os.close(ready)
+            yield
+        finally:
+            if agent:
+                asked = agent.poll() is None
+                agent.terminate()
+                try:
+                    agent.wait(5)
+                except subprocess.TimeoutExpired:
+                    agent.kill()
+                    agent.wait()
+                if asked:
+                    with contextlib.suppress(termios.error, NameError):  # it may have been ended in the middle of the question
+                        termios.tcsetattr(terminal, termios.TCSANOW, state)
+            os.close(terminal)
 
     def _tell(self, text: str) -> None:
         """A window that is gone, or a full disk behind a pipe, is no reason to stop listening."""
@@ -228,11 +281,20 @@ class Boot:
         if code == 126:
             return _verdict(BootError("the password was not given, so nothing was changed"), action, True)
         if code == 127:
-            hint = "Try again. If no window asked for your password, start this from a terminal, where pkexec can ask."
+            said = next((line.strip() for line in reversed(complaint.splitlines())
+                         if line.strip() and "incident has been reported" not in line), "")
             if "No authentication agent" in complaint or "textual authentication agent" in complaint:
-                hint = ("No program is running that could ask for your password. Start this from a terminal, or start a polkit "
-                        "agent with your session.")
-            return _verdict(BootError("the system did not allow it, so nothing was changed", hint), action, True)
+                why, hint = "nobody could ask for your password", ("Start this from a terminal, or start a polkit agent with your "
+                                                                   "session.")
+            elif "Not authorized" in complaint:
+                why, hint = "the password was wrong, or this account may not do it", "Try again."
+            elif "authority" in complaint.lower():
+                why, hint = "polkit, which asks for the password, is not running", "See: systemctl status polkit"
+            else:
+                why, hint = "the system did not allow it", _plain(said, 300)
+            if action == "undo":
+                hint = f"{hint} This does the same without polkit: sudo {HELPER} undo".strip()
+            return _verdict(BootError(f"{why}, so nothing was changed", hint), action, True)
         if code == -signal.SIGINT:  # Ctrl-C at the password; once the helper runs, it catches this signal and answers
             return _verdict(BootError("stopped before anything was changed"), action, True)
         if code == 2:  # it did not even understand what to do
@@ -366,7 +428,7 @@ def _verdict(error: BootError, action: str, safe: bool | None) -> BootError:
         if action in CHANGES:
             error.hint = f"Your computer starts as before, it is safe to restart. {error.hint}".strip()
         return error
-    what = "DO NOT RESTART YET" if safe is False else "BEFORE YOU RESTART, run `onigiri boot status`"
+    what = "DO NOT RESTART YET" if safe is False else "BEFORE YOU RESTART, run `onigiri boot status --full`"
     error.message = f"{what}: {error.message}"
     error.args = (error.message,)
     if "RECOVERY.md" not in error.hint:

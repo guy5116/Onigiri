@@ -6,7 +6,6 @@ checks everything again and puts everything back if something fails. This page s
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ from typing import Any
 from gi.repository import Adw, Gdk, GLib, Gtk
 
 from onigiri import schema
-from onigiri.boot.client import Boot
+from onigiri.boot.client import INSTALL, Boot
 from onigiri.errors import BootError
 from onigiri.gui import dialogs
 from onigiri.gui.pages.base import Page
@@ -321,8 +320,7 @@ class PAGE(Page):
         self._show_steps()
 
     def _copy(self) -> None:
-        name = "packaging/install-boot-helper"
-        self.window.get_clipboard().set(f"sudo {shlex.quote(str(HERE / name)) if (HERE / name).is_file() else name}")
+        self.window.get_clipboard().set(INSTALL)
         self.window.toast("Copied. Paste it into a terminal.")
 
     @property
@@ -542,7 +540,7 @@ class PAGE(Page):
         rows.append(fold)
         if answer.get("interrupted"):
             warnings.append("the last change of the boot look was cut off. Press Undo to put things in order")
-        warnings += [f"{name} does not have the contents your boot menu expects" for name in answer.get("damaged") or []]
+        warnings += [str(problem) for problem in answer.get("damaged") or []]
         # An empty list of damaged files also comes from a helper that could not find the boot partition at all.
         looked = "problem" in menu and not menu["problem"] and answer.get("damaged") == [] and bool(kernels)
         sound = looked and all(kernel.get("healthy") is True for kernel in kernels)
@@ -552,10 +550,9 @@ class PAGE(Page):
         elif self._unclear:
             warnings.append("this does not show that all is well, so do not restart yet. Press Undo or open the rescue guide")
         self._show_result("Looked at the boot files", answer.get("message", ""), warnings, *rows)
-        if answer.get("damaged"):
+        if answer.get("damaged") and answer.get("starts") is not True:  # else it is only an old entry of something else
             self._unclear = True
-            self.alarm("A boot file is damaged",
-                       f"{', '.join(map(str, answer['damaged']))}: the boot loader may refuse to start it.")
+            self.alarm("A boot file is damaged", f"{'. '.join(map(str, answer['damaged']))}. The computer may not start.")
 
     # ---- trouble
     def trouble(self, error: BaseException, changing: bool) -> None:

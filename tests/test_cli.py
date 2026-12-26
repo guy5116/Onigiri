@@ -279,3 +279,49 @@ def test_completions_parse(home, capsys, shell, tmp_path):
     file.write_text(out)
     check = subprocess.run([shell, "--no-execute" if shell == "fish" else "-n", str(file)], capture_output=True, text=True)
     assert check.returncode == 0, check.stderr
+
+
+# ---- the boot part: what a person reads
+@pytest.fixture
+def helper(monkeypatch):
+    """A helper that is installed and answers with what the test puts in here."""
+    from onigiri.boot.client import Boot
+    answers = {}
+    monkeypatch.setattr(Boot, "supported", lambda self: {"menu": None, "splash": None})
+    monkeypatch.setattr(Boot, "helper_problem", lambda self: None)
+    monkeypatch.setattr(Boot, "build", lambda self, theme, parts: {"parts": parts})
+    monkeypatch.setattr(Boot, "_call", lambda self, action, *_, **__: {"ok": True, "warnings": [], **answers.get(action, {})})
+    return answers
+
+
+SOUND = {"menu": {"problem": None, "look": "onigiri"}, "damaged": [], "starts": True, "interrupted": False, "busy": False,
+         "splash": {"theme": "onigiri", "kernels": [{"name": "linux", "onigiri": True, "running": True, "healthy": True}]}}
+
+
+@pytest.mark.parametrize("change, code, words", [
+    ({}, 0, "safe to restart"),
+    ({"damaged": ["Old: /gone is missing"]}, 0, "/gone is missing"),
+    ({"damaged": ["linux: x does not match its checksum"], "starts": False}, 1, "DO NOT RESTART YET"),
+    ({"interrupted": True}, 1, "cut off"),
+    ({"busy": True}, 1, "Wait until it is done"),
+    ({"starts": None, "menu": {"problem": "limine.conf is missing"}}, 1, "says nothing about the next start"),
+    ({"menu": None, "splash": None, "starts": None}, 1, "says nothing about the next start"),
+])
+def test_boot_status_says_whether_to_restart(home, capsys, helper, change, code, words):
+    helper["status"] = SOUND | change
+    found, said, _ = run(capsys, "boot", "status", "--full")
+    assert found == code and words in said and ("safe to restart" in said) is (code == 0)
+    assert json.loads(run(capsys, "boot", "status", "--full", "--json")[1].split("--full\n")[-1].split("installed\n")[-1])["ok"]
+    assert "--full" in run(capsys, "boot", "status")[1], "without it nobody has looked at the boot files"
+
+
+def test_boot_commands_say_what_comes_next(home, capsys, helper, mine):
+    code, _, err = run(capsys, "boot", "check")
+    assert code == 1 and "onigiri boot check --theme" in err and "onigiri apply" not in err
+    said = run(capsys, "boot", "check", "--theme", "mine", "--part", "menu")[1]
+    assert "Next: onigiri boot install --theme mine --part menu" in said
+    helper["install"] = {"fallback": ["linux-lts"]}
+    said = run(capsys, "boot", "install", "--theme", "mine", "-y")[1]
+    assert "--all-kernels" in said and "onigiri boot undo" in said
+    assert "looks." in run(capsys, "boot", "install", "--theme", "mine", "--part", "menu", "-y")[1]
+    assert "No boot backups yet" in run(capsys, "boot", "list")[1]

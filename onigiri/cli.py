@@ -653,6 +653,33 @@ def _restore(ctx: Ctx, work: Engine, backup: Backup, args: argparse.Namespace) -
 
 
 # ---- boot
+def boot_words(answer: dict) -> int:
+    """What the helper found on the boot partition, for somebody who only wants to know whether the computer still starts."""
+    menu, splash = answer.get("menu") or {}, answer.get("splash") or {}
+    looks = {"onigiri": "from Onigiri", "other": "a look of your own", "plain": "without a look"}
+    say(f"menu     {clean(str(menu.get('problem') or looks.get(menu.get('look'), 'not known')))}")
+    say(f"splash   {clean(str(splash.get('problem') or splash.get('theme') or 'none'))}")
+    for kernel in splash.get("kernels") or []:
+        has = {True: "has the splash of Onigiri", False: "has the splash from before"}.get(kernel.get("onigiri"), "cannot be read")
+        say(f"kernel   {clean(str(kernel.get('name')))}: {has}" + (", running now" if kernel.get("running") else "")
+            + ("" if kernel.get("healthy") else out.bad(", damaged")))
+    if answer.get("busy"):
+        say(out.warn("! Another Onigiri is changing the boot files right now. Wait until it is done, then look again."))
+        return 1
+    for problem in answer.get("damaged") or []:
+        say(out.warn(f"! {clean(str(problem))}"))
+    if answer.get("starts") is None:
+        say(out.warn("! The boot files could not be looked at, so this says nothing about the next start."))
+    elif not answer["starts"]:
+        say(out.bad("✗ DO NOT RESTART YET. ") + "Put it in order with: onigiri boot undo   If that fails, see docs/RECOVERY.md.")
+    elif answer.get("interrupted"):
+        say(out.warn("! The last change was cut off. Before you restart, put things in order: onigiri boot undo"))
+    else:
+        say(out.good("✓ ") + "The kernels of this system check out, it is safe to restart.")
+        return 0
+    return 1
+
+
 def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
     from onigiri.boot.client import Boot
 
@@ -670,16 +697,27 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
             say(f"{part:<8} {out.good('supported') if not why else out.dim(why)}")
         problem = boot.helper_problem()
         say(f"helper   {out.good('installed') if not problem else problem}")
-        if not problem and args.full:
-            answer = boot.status()
+        if not args.full:
+            say(out.dim("Whether the boot files are in order: onigiri boot status --full"))
+            return 0
+        answer = boot.status()
+        if answer.get("sandbox"):
+            return finished(answer, "")
+        if args.json:
             say(json.dumps(answer, indent=1))
-            if (answer.get("splash") or {}).get("all_kernels"):
-                say("The new splash has worked. To give it to your other kernels too: onigiri boot install --all-kernels")
-        return 0
+            return 0
+        say("")
+        code = boot_words(answer)
+        if (answer.get("splash") or {}).get("all_kernels"):
+            say("The new splash has worked. To give it to your other kernels too: onigiri boot install --all-kernels")
+        return code
     if args.action in ("undo", "backup", "restore", "list"):
         if args.action == "list":
-            for b in boot.backups():
+            found = boot.backups()
+            for b in found:
                 say(f"{out.bold(str(b.get('id')))}  {clean(str(b.get('note', '')))}")
+            if not found:
+                say("No boot backups yet. Every change makes one, and so does: onigiri boot backup")
             return 0
         if args.action == "backup":
             say(out.good("✓ ") + f"Boot backup {boot.backup(' '.join(args.note)).get('id', '')}")
@@ -699,6 +737,9 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
             note(out.warn(f"! {part}: {unsupported[part]}"))
     if not usable:
         raise OnigiriError("nothing to do here")
+    if not args.theme and not engine(ctx).state()["theme"]:
+        raise OnigiriError("no theme is in use yet, so say which one", f"For example: onigiri boot {args.action} --theme ume   "
+                           "See `onigiri list`.")
     theme = library(ctx).load(current_slug(ctx, args.theme))
     if args.action == "preview":
         if args.vm:
@@ -712,12 +753,21 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
         return 0
     request = boot.build(theme, usable)
     if args.action == "check":
-        return finished(boot.check(request), "All checks passed. Nothing was changed.")
-    say("This changes how the boot " + " and ".join(usable) + " look. Your boot entries stay as they are.")
+        finished(boot.check(request), "All checks passed. Nothing was changed.")
+        chosen = (f" --theme {args.theme}" if args.theme else "") + (f" --part {args.part}" if args.part != "both" else "")
+        say(f"Next: onigiri boot install{chosen}")
+        return 0
+    say(f"This changes how the boot {' and '.join(usable)} {'look' if len(usable) > 1 else 'looks'}. "
+        "Your boot entries stay as they are.")
     say(out.dim("Everything is backed up and checked first. Read docs/RECOVERY.md once, ideally on your phone."))
     if not confirm("Go on?", args):
         return 1
-    return finished(boot.install(request), "Done.")
+    answer = boot.install(request)
+    finished(answer, "Done.")
+    if answer.get("fallback"):
+        say("Once it has started well: onigiri boot install --all-kernels")
+    say("If you do not like it: onigiri boot undo")
+    return 0
 
 
 # ---- the rest
@@ -848,7 +898,9 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_parser("prune", help="delete old automatic backups").add_argument("--keep", type=int, default=10)
 
     boot = group("boot", cmd_boot, "boot menu and splash (needs the helper, asks for your password)", action="status", full=False)
-    boot.add_parser("status", help="what is supported here").add_argument("--full", action="store_true")
+    sub = boot.add_parser("status", help="what is supported here")
+    sub.add_argument("--full", action="store_true", help="look at the boot files too (asks for your password)")
+    sub.add_argument("--json", action="store_true", help="with --full: everything the helper found, for programs")
     for name, help in (("preview", "draw it, no password needed"), ("check", "all checks, no changes"), ("install", "use it")):
         sub = boot.add_parser(name, help=help)
         sub.add_argument("--theme")

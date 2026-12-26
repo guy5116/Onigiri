@@ -1122,7 +1122,46 @@ def test_every_step_of_the_splash_has_a_limit(machine):
     for unit in h.LIMIT_UNITS:
         assert "TimeoutStartSec=" in machine.at(f"/etc/systemd/system/plymouth-{unit}.service.d/onigiri.conf").read_text(), unit
     limit = machine.at("/etc/systemd/system/plymouth-start.service.d/onigiri.conf").read_text()
-    assert "SendSIGKILL=yes" in limit and "rm -f /run/plymouth/pid" in limit, "or systemd asks a dead program for the password"
+    assert "SendSIGKILL=yes" in limit and "PIDFile=/run/plymouth/pid" in limit, "or systemd asks a dead program for the password"
+    assert limit.index("udevadm settle") < limit.index("plymouth --ping"), "it is loaded once the graphics driver is there"
+
+
+def test_undo_takes_the_limits_out_of_the_new_image_too(machine):
+    good(machine, "install", {"splash": splash()})
+
+    def inside():
+        return {name for name in h.boot_image_content(machine, f"{FOLDER}/{MAIN}/initramfs") if name.endswith("onigiri.conf")}
+
+    assert inside()
+    good(machine, "undo")
+    assert not inside() and not any(machine.is_file(path) for path in h.LIMITS.values())
+
+
+@pytest.mark.parametrize("name, words", [("SIGINT", "Ctrl+C"), ("SIGHUP", "terminal was closed"), ("SIGTERM", "by the system")])
+def test_who_stopped_it_is_said_in_plain_words(machine, name, words):
+    def stop(number, argv):
+        machine.stopped = name
+
+    machine.on_run = stop
+    assert words in ask(machine, "install", BOTH)["error"]
+
+
+def test_a_change_says_whether_it_is_safe_to_restart(machine):
+    assert "safe to restart" in good(machine, "install", {"menu": menu()})["message"]
+    assert "Restart" in good(machine, "install", {"splash": splash()})["message"]
+    assert "safe to restart" in good(machine, "undo")["message"]
+    assert "restart" not in good(machine, "check", BOTH)["message"]
+
+
+def test_status_says_whether_this_system_starts(machine):
+    assert good(machine, "status")["starts"] is True
+    write(machine.root, "/boot/limine.conf", conf_of(machine) + "/Old\n  protocol: linux\n  path: boot():/gone\n")
+    reply = good(machine, "status")
+    assert reply["starts"] is True and "Old" in reply["damaged"][0], "it never worked and does not matter"
+    write(machine.root, f"{FOLDER}/{MAIN}/initramfs", b"half")
+    assert good(machine, "status")["starts"] is False
+    machine.at("/boot/limine.conf").unlink()
+    assert good(machine, "status")["starts"] is None
 
 
 def test_the_copy_of_the_menu_file_has_the_entries_of_today(machine):
@@ -1653,7 +1692,7 @@ def test_a_damaged_image_on_another_partition_is_noticed(machine):
     write(machine.root, "/boot/limine.conf", conf_of(machine).replace("boot():", f"uuid({partition}):"))
     machine.tool_findmnt = lambda *args: "/kernels\n" if args[-1] == f"PARTUUID={partition}" else ""
     assert good(machine, "status")["damaged"] == []
-    assert "all boot files check out" in good(machine, "install", {"menu": menu()})["message"]
+    assert "All boot files check out" in good(machine, "install", {"menu": menu()})["message"]
     write(other, f"{MACHINE}/{MAIN}/initramfs", b"half")
     assert "does not match its checksum" in good(machine, "status")["damaged"][0]
     for command, request in (("install", {"splash": splash()}), ("undo", None)):
