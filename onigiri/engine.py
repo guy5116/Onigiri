@@ -1,17 +1,23 @@
 """Applying a theme, and getting back.
 
     plan     every target describes its result on a Stage; apps' own checkers look at a copy. Nothing is written.
-    commit   back up what is about to change, note it in a journal, write files atomically, set settings, read back.
+    commit   back up what is about to change, note it in a journal, write files atomically, read them back, set settings.
              Any failure puts everything back. If the power goes out in the middle, the next start finishes the job
-             of putting things back, using the journal and the backup.
+             of putting things back, using the journal and the backup. The moment our own state file is replaced is the
+             moment the change counts as done.
+
+Files say for themselves what is ours (marked blocks, files of our own). Settings do not, so state.json keeps "originals":
+the value of each setting before Onigiri first changed it, and what Onigiri made of it. A theme that has no opinion about
+a setting gives it back, and so does eject, unless the person has chosen something else in the meantime.
     reload   ask running programs to pick up the change. Failing here is a message, not an error.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -80,6 +86,8 @@ class Engine:
         state.setdefault("theme", "")
         if not isinstance(state.get("history"), list):
             state["history"] = []
+        if not isinstance(state.get("originals"), dict):
+            state["originals"] = {}
         return state
 
     def _save_state(self, state: dict[str, Any]) -> None:
@@ -116,20 +124,57 @@ class Engine:
                 plan.owners.setdefault(f"{provider} {key}", []).append(target)
             stage.merge(child)
             plan.targets.append(target)
+        for target in plan.targets:
+            for provider, key in self._give_back(stage, target.sources(self.ctx).settings):
+                plan.owners.setdefault(f"{provider} {key}", []).append(target)
         plan.files, plan.settings, plan.notes = stage.file_changes(), stage.setting_changes(), stage.notes
         return plan
 
+    # ---- settings we changed and nobody asks for any more
+    def _give_back(self, stage: Stage, keys: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Put the original values of these settings on the stage, except where a target or the person decided otherwise."""
+        originals, returned = self.state()["originals"], []
+        for provider, key in dict.fromkeys(keys):
+            entry = originals.get(f"{provider} {key}")
+            source = self.ctx.providers.get(provider)
+            if not isinstance(entry, dict) or not source or not source.valid_key(key) or (provider, key) in stage._settings:
+                continue
+            before = entry.get("before")
+            if (before is None and not source.can_unset) or not source.available():
+                continue
+            if stage.get_setting(provider, key) in entry.get("ours", ()):
+                stage.set_setting(provider, key, before)
+                returned.append((provider, key))
+        return returned
+
+    def _note_originals(self, state: dict[str, Any], settings: Sequence[SettingChange]) -> None:
+        for setting in settings:
+            name = f"{setting.provider} {setting.key}"
+            known = state["originals"].get(name)
+            theirs = known["before"] if known and setting.before in known["ours"] else setting.before
+            if setting.after == theirs:
+                state["originals"].pop(name, None)
+                continue
+            try:  # some programs store 0.88 and answer 0.8799999952316284
+                now = self.ctx.providers[setting.provider].get([setting.key])[setting.key]
+            except OnigiriError:
+                now = setting.after
+            state["originals"][name] = {"before": theirs, "ours": list(dict.fromkeys([setting.after, now]))}
+
     # ---- the only place that changes anything
-    def commit(self, files: Sequence[FileChange], settings: Sequence[SettingChange], *, note: str, theme: str = "",
-               remember: bool = True) -> Backup | None:
-        """All or nothing. The caller holds the lock. Returns the backup of the state before."""
+    def commit(self, files: Sequence[FileChange], settings: Sequence[SettingChange], *, note: str,
+               finish: Callable[[dict[str, Any], Backup, dict[str, str | None]], None]) -> Backup | None:
+        """All or nothing. The caller holds the lock. Returns the backup of the state before.
+
+        `finish` brings our own state up to date; it is saved together with the fact that this change is complete.
+        """
         if not files and not settings:
             return None
         for change in files:
             if fsio.read_bytes(change.path) != change.before:
                 raise ConflictError(f"{self.ctx.tilde(change.path)} was changed by another program just now", "Try again.")
         backup = self.backups.create([c.path for c in files], [(s.provider, s.key) for s in settings], kind="auto", note=note,
-                                     theme=theme, contents={c.path: c.before for c in files})
+                                     theme=self.state()["theme"], contents={c.path: c.before for c in files})
         fsio.private_dir(self.ctx.own_state)
         after = {str(c.path): None if c.after is None else fsio.digest(c.after) for c in files}
         fsio.atomic_write(self._journal, json.dumps({"backup": backup.id, "after": after, "note": note}).encode(), 0o600)
@@ -142,15 +187,19 @@ class Engine:
                     fsio.remove(change.path)
                 else:
                     fsio.atomic_write(change.path, change.after, change.mode)
+            for change in files:  # before the settings: Noctalia may rewrite some of these when its colours change
+                if fsio.read_bytes(change.path) != change.after:
+                    raise ApplyError(f"{self.ctx.tilde(change.path)} does not hold what was written")
             by_provider: dict[str, dict[str, str | None]] = {}
             for setting in settings:
                 by_provider.setdefault(setting.provider, {})[setting.key] = setting.after
             for provider, values in by_provider.items():
                 self.progress(f"Changing {self.ctx.providers[provider].name}")
                 self.ctx.providers[provider].set(values)
-            for change in files:
-                if fsio.read_bytes(change.path) != change.after:
-                    raise ApplyError(f"{self.ctx.tilde(change.path)} does not hold what was written")
+            state = self.state()
+            finish(state, backup, after)
+            state["last_change"] = backup.id
+            self._save_state(state)
         except BaseException as error:
             left = self._put_back(backup, after)
             if left:
@@ -162,16 +211,20 @@ class Engine:
             if isinstance(error, OnigiriError):
                 raise ApplyError(f"{error.message}. Everything was put back.", error.hint) from error
             raise
-        if remember:
-            state = self.state()
-            state["history"].append({"backup": backup.id, "theme_before": state["theme"], "note": note, "after": after,
-                                     "time": time.time()})
-            state["history"] = state["history"][-MAX_HISTORY:]
-            state["theme"] = theme
-            self._save_state(state)
         fsio.remove(self._journal)
         self.backups.prune(KEEP_AUTO, protect=[h["backup"] for h in self.state()["history"]])
         return backup
+
+    def _change(self, files: Sequence[FileChange], settings: Sequence[SettingChange], *, note: str, theme: str) -> Backup | None:
+        """A commit that can be undone."""
+        def finish(state: dict[str, Any], backup: Backup, after: dict[str, str | None]) -> None:
+            state["history"].append({"backup": backup.id, "theme_before": state["theme"], "note": note, "after": after,
+                                     "originals_before": copy.deepcopy(state["originals"]), "time": time.time()})
+            state["history"] = state["history"][-MAX_HISTORY:]
+            state["theme"] = theme
+            self._note_originals(state, settings)
+
+        return self.commit(files, settings, note=note, finish=finish)
 
     def _put_back(self, backup: Backup, after: dict[str, str | None]) -> list[str]:
         """Undo a commit that stopped half way. Files that somebody else changed since are left alone and reported."""
@@ -215,11 +268,20 @@ class Engine:
         except (ValueError, KeyError, TypeError, OnigiriError) as error:
             raise ApplyError(f"an earlier change was cut off and its journal is unusable: {error}",
                              f"Look at `onigiri backup list`, then delete {self.ctx.tilde(self._journal)}.") from error
+        if self.state().get("last_change") == backup.id:  # it was complete, only the journal was still there
+            fsio.remove(self._journal)
+            return ""
         left = self._put_back(backup, after)
         fsio.remove(self._journal)
         if left:
             return f"An earlier change ({note}) was cut off. Put back, except: {'; '.join(left)} (backup {backup.id})"
         return f"An earlier change ({note}) was cut off; everything is back as it was before it."
+
+    def _settle(self) -> None:
+        """What was planned before a recovery no longer fits what is on the disk after it."""
+        recovered = self.recover()
+        if recovered:
+            raise ConflictError(recovered, "Run the command again.")
 
     # ---- what people do
     def apply(self, plan: Plan) -> Outcome:
@@ -227,18 +289,15 @@ class Engine:
             raise ApplyError("nothing was changed, because: " + "; ".join(f"{p.target}: {p.message}" for p in plan.fatal),
                              "Leave a target out with --skip, or fix the problem.")
         with self.lock():
-            messages = [m for m in [self.recover()] if m]
-            if messages:
-                raise ConflictError(messages[0], "Run the command again.")
+            self._settle()
             self._baseline(plan)
-            backup = self.commit(plan.files, plan.settings, note=f"apply {plan.theme.slug}", theme=plan.theme.slug)
+            backup = self._change(plan.files, plan.settings, note=f"apply {plan.theme.slug}", theme=plan.theme.slug)
             if backup is None:
                 state = self.state()
                 if state["theme"] != plan.theme.slug:
                     state["theme"] = plan.theme.slug
                     self._save_state(state)
-        messages += self.reload(plan.targets, plan)
-        return Outcome(len(plan.files), len(plan.settings), backup.id if backup else "", messages)
+        return Outcome(len(plan.files), len(plan.settings), backup.id if backup else "", self.reload(plan.targets, plan))
 
     def _baseline(self, plan: Plan) -> None:
         """Before the very first change, keep a full copy of how everything looked. It is never pruned."""
@@ -300,10 +359,15 @@ class Engine:
             if edited and not force:
                 raise ConflictError(f"edited since then: {', '.join(edited)}", "Undo anyway, losing those edits, with --force. "
                                     "(They are kept in an automatic backup.)")
-            self.commit(files, settings, note=f"undo {last['note']}", remember=False)
-            state["history"].pop()
-            state["theme"] = last.get("theme_before", "")
-            self._save_state(state)
+
+            def finish(state: dict[str, Any], *_: object) -> None:
+                state["history"].pop()
+                state["theme"] = last.get("theme_before", "")
+                state["originals"] = last.get("originals_before", state["originals"])
+
+            if self.commit(files, settings, note=f"undo {last['note']}", finish=finish) is None:  # all is back already
+                finish(state)
+                self._save_state(state)
         return Outcome(len(files), len(settings), "", self._reload_for(files, settings))
 
     def everything(self) -> tuple[list[Path], list[tuple[str, str]]]:
@@ -340,20 +404,27 @@ class Engine:
 
     def commit_restore(self, backup_id: str, files: Sequence[FileChange], settings: Sequence[SettingChange]) -> Outcome:
         with self.lock():
-            recovered = self.recover()
-            if recovered:
-                raise ConflictError(recovered, "Run the command again.")
+            self._settle()
             theme = self.backups.load(backup_id).theme
-            backup = self.commit(files, settings, note=f"restore {backup_id}", theme=theme)
+            backup = self._change(files, settings, note=f"restore {backup_id}", theme=theme)
         return Outcome(len(files), len(settings), backup.id if backup else "", self._reload_for(files, settings))
 
     def eject(self) -> Outcome:
-        """Take Onigiri out of every config. Themes and backups stay."""
-        stage = Stage(self.ctx)
-        for target in all_targets():
-            target.eject(stage)
-        files, settings = stage.file_changes(), stage.setting_changes()
+        """Take Onigiri out of every config. Themes and backups stay. One config that cannot be cleaned stops no other."""
         with self.lock():
-            self.recover()
-            backup = self.commit(files, settings, note="eject", theme="")
-        return Outcome(len(files), len(settings), backup.id if backup else "", self._reload_for(files, settings))
+            self._settle()
+            stage, failed = Stage(self.ctx), []
+            for target in all_targets():
+                child = Stage(self.ctx, stage)
+                try:
+                    target.eject(child)
+                except OnigiriError as error:
+                    failed.append(f"{target.name} still has Onigiri's lines: {error.message}. {error.hint}".strip())
+                    continue
+                stage.merge(child)
+            names = [name.partition(" ") for name in self.state()["originals"]]
+            self._give_back(stage, [(provider, key) for provider, _, key in names])
+            files, settings = stage.file_changes(), stage.setting_changes()
+            backup = self._change(files, settings, note="eject", theme="")
+        messages = [*failed, *stage.notes, *self._reload_for(files, settings)]
+        return Outcome(len(files), len(settings), backup.id if backup else "", messages)

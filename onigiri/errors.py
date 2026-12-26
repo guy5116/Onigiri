@@ -29,4 +29,6 @@ class BackupError(OnigiriError):
 
 
 class BootError(OnigiriError):
-    """The boot menu or splash could not be changed. Nothing half-done is left behind."""
+    """The boot menu or splash could not be changed."""
+
+    safe_to_restart: bool | None = None  # None: nobody knows

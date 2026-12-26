@@ -29,13 +29,16 @@ def read_bytes(path: Path, limit: int = MAX_CONFIG) -> bytes | None:
         return None
     except OSError as error:
         raise OnigiriError(f"cannot read {path}: {error.strerror}") from error
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OnigiriError(f"{path} is not a regular file")
         if info.st_size > limit:
             raise OnigiriError(f"{path} is larger than {limit // 1024 // 1024} MB, which is not a config file")
-        return handle.read()
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
 
 
 def real_target(path: Path) -> Path:

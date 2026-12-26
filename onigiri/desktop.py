@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 class Provider:
     id = ""
     name = ""
+    can_unset = True  # False: None cannot be brought back
 
     def __init__(self, ctx: Ctx):
         self.ctx = ctx
@@ -146,13 +147,26 @@ class FishVars(Provider):
 class Noctalia(Provider):
     """The Noctalia shell, over its own command interface. Its settings.toml is never edited behind its back.
 
-    Keys: wallpaper, scheme ('custom Onigiri'), mode, and 'config:<path>' for single settings.
+    Keys: wallpaper, scheme ('custom Onigiri'), mode, and 'config:<path>' for single settings. The list of settings is
+    exact on purpose: Noctalia also has settings that hold commands to run, and an imported backup must not reach those.
     """
 
     id = "noctalia"
     name = "Noctalia"
-    _CONFIG = re.compile(r"config:(shell\.launcher|shell\.panel|shell|bar|notification|dock|osd|lockscreen|backdrop|wallpaper)"
-                         r"(\.[a-z0-9_]{1,40}){1,3}\Z")
+    can_unset = False
+    _CONFIG = re.compile(
+        r"config:(?:bar\.[A-Za-z0-9_-]{1,40}\."
+        r"(?:background_opacity|radius|border_width|shadow|capsule|font_scale|position|thickness|margin_edge|margin_ends)"
+        r"|shell\.(?:corner_radius_scale|font_family)"
+        r"|shell\.panel\.(?:transparency_mode|border_width|shadow|launcher_placement|launcher_position)"
+        r"|shell\.launcher\.(?:show_icons|width|app_grid)"
+        r"|wallpaper\.fill_mode|notification\.border_width"
+        r"|bar\.order|shell\.greeter_sync\.auto_sync)\Z")
+    _READ_ONLY = {"config:bar.order", "config:shell.greeter_sync.auto_sync"}
+    # where the chosen palette is stored, per kind; color-scheme-get answers with what shows right now instead
+    _SCHEMES = {"wallpaper": "wallpaper_scheme", "builtin": "builtin", "community": "community_palette", "custom": "custom_palette"}
+    _VALUE = re.compile(r"[^\x00-\x1f\x7f]{0,400}\Z")
+    _MONITOR = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
     _SCHEME = re.compile(r"(builtin|wallpaper|community|custom) [\w .+\-]{1,80}\Z")
 
     def available(self) -> bool:
@@ -171,25 +185,59 @@ class Noctalia(Provider):
     def get(self, keys: Iterable[str]) -> dict[str, str | None]:
         keys = list(keys)
         self._check(keys)
-        commands = {"wallpaper": ["wallpaper-get"], "scheme": ["color-scheme-get"], "mode": ["theme-mode-get"]}
+        special = {"wallpaper": self._wallpaper, "scheme": self._scheme, "mode": lambda: self._saved("theme.mode")}
         found: dict[str, str | None] = {}
         for key in keys:
-            command = commands.get(key) or ["config-get", key.removeprefix("config:")]
             try:
-                found[key] = self._msg(*command, effect=False) or None
+                found[key] = (special[key]() if key in special
+                              else self._msg("config-get", key.removeprefix("config:"), effect=False)) or None
             except OnigiriError:
                 found[key] = None
         return found
+
+    def _saved(self, path: str) -> str:
+        return self._msg("config-get", path, effect=False).strip("'\"")
+
+    def _scheme(self) -> str | None:
+        source = self._saved("theme.source")
+        name = self._saved(f"theme.{self._SCHEMES[source]}") if source in self._SCHEMES else ""
+        return f"{source} {name}" if name else None
+
+    def _wallpaper(self) -> str | None:
+        """One path, or a JSON table if monitors differ, so that undo gives each its own picture back."""
+        main = self._msg("wallpaper-get", effect=False)
+        result = self.ctx.runner.run(["niri", "msg", "--json", "outputs"], effect=False, timeout=4)
+        try:
+            monitors = [m for m in json.loads(result.out) if self._MONITOR.match(m)] if result.ok else []
+        except (ValueError, TypeError):
+            monitors = []
+        each = {m: self._msg("wallpaper-get", m, effect=False) for m in monitors}
+        if all(path == main for path in each.values()):
+            return main
+        return json.dumps({"": main, **each}, ensure_ascii=False)
+
+    def _set_wallpaper(self, value: str) -> None:
+        try:
+            wanted = json.loads(value) if value.startswith("{") else {"": value}
+        except ValueError:
+            wanted = {"": ""}
+        for monitor, path in wanted.items():
+            if not isinstance(path, str) or not (path.startswith("/") or re.match(r"color:#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\Z", path)):
+                raise OnigiriError("the wallpaper must be an absolute path")
+            if monitor and not self._MONITOR.match(monitor):
+                raise OnigiriError(f"not a monitor: {monitor!r}")
+        for monitor, path in wanted.items():  # the one for all comes first and would overwrite the others
+            self._msg("wallpaper-set", *([monitor] if monitor else []), path)
 
     def set(self, values: Mapping[str, str | None]) -> None:
         self._check(values)
         for key, value in values.items():
             if value is None:
                 continue  # Noctalia has no "unset" over IPC; its default was in effect and stays reachable in its settings
+            if key in self._READ_ONLY or not self._VALUE.match(value):  # a line break could smuggle in a second setting
+                raise OnigiriError(f"Noctalia: {key} cannot be set to {value[:60]!r}")
             if key == "wallpaper":
-                if not value.startswith("/"):
-                    raise OnigiriError("the wallpaper must be an absolute path")
-                self._msg("wallpaper-set", value)
+                self._set_wallpaper(value)
             elif key == "scheme":
                 if not self._SCHEME.match(value):
                     raise OnigiriError(f"not a Noctalia colour scheme: {value!r}")
@@ -207,7 +255,7 @@ class Memory(Provider):
 
     def __init__(self, ctx: Ctx, real: Provider, values: dict[str, str | None] | None = None):
         super().__init__(ctx)
-        self.id, self.name, self.real = real.id, real.name, real
+        self.id, self.name, self.real, self.can_unset = real.id, real.name, real, real.can_unset
         self.values: dict[str, str | None] = dict(values or {})
         self.fail_on: set[str] = set()  # tests: pretend these keys cannot be set
 

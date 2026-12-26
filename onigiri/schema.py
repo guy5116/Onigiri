@@ -158,6 +158,7 @@ SECTIONS: dict[str, str] = {
     "prompt": "Shell prompt",
     "fetch": "fetch",
     "fastfetch": "fastfetch",
+    "apps": "Terminal apps",
     "claude": "Claude Code",
     "boot": "Boot menu and splash",
 }
@@ -258,8 +259,9 @@ CORE_FIELDS: tuple[Field, ...] = (
 def fields() -> dict[str, Field]:
     """Every known setting, core ones first."""
     from onigiri import targets
+    from onigiri.boot.fields import BOOT_FIELDS
 
-    found: dict[str, Field] = {f.key: f for f in CORE_FIELDS}
+    found: dict[str, Field] = {f.key: f for f in (*CORE_FIELDS, *BOOT_FIELDS)}
     for target in targets.all_targets():
         for f in target.fields:
             if f.key in found:

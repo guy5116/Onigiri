@@ -6,8 +6,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
-declare -A shards=([tests/test_boot_client.py]=8 [tests/test_boot_helper.py]=4)      # slow files, run in this many parts
-logs=$(mktemp -d); trap 'rm -rf "${logs:?}"' EXIT
+declare -A shards=([tests/test_boot_client.py]=12 [tests/test_boot_helper.py]=6)      # slow files, run in this many parts
+logs=$(mktemp -d); trap 'rm -rf "${logs:?}" 2>/dev/null || { sleep 1; rm -rf "${logs:?}"; }' EXIT  # fish may still be writing
 if [ $# -gt 0 ]; then files=("${@/#/tests/test_}"); files=("${files[@]/%/.py}"); else files=(tests/test_*.py); fi
 
 one() { # file, shard "i/n", log folder: one summary line, and the details only if something failed
@@ -19,13 +19,15 @@ one() { # file, shard "i/n", log folder: one summary line, and the details only 
 }
 export -f one
 # slow ones first, so that they do not end up last and alone
+# Splitting must not lose tests: what ran has to be what pytest finds. Counted while the tests run.
+env -u ONIGIRI_SHARD python3 -m pytest -p no:cacheprovider --collect-only "${files[@]}" -o addopts= 2>/dev/null |
+  sed -nE 's/^=* ?([0-9]+) tests? collected.*/\1/p' > "$logs/total" &
 { for f in "${!shards[@]}"; do [[ " ${files[*]} " != *" $f "* ]] || for ((i = 0; i < shards[$f]; i++)); do printf '%s\0%s\0' "$f" "$i/${shards[$f]}"; done; done
   for f in "${files[@]}"; do [ -n "${shards[$f]:-}" ] || printf '%s\0%s\0' "$f" 0/1; done
 } | xargs -0 -n 2 -P "$jobs" bash -c 'one "$1" "$2" "$0"' "$logs"
 
-# Splitting must not lose tests: what ran has to be what pytest finds
-ran=$(cat "$logs"/*.xml 2>/dev/null | grep -o '<testcase ' | wc -l)
+wait
+ran=$(cat "$logs"/*.xml 2>/dev/null | grep -o '<testcase ' | wc -l); total=$(cat "$logs/total")
 [ ! -e "$logs/failed" ] || { echo "FAILED"; exit 1; }
-total=$(env -u ONIGIRI_SHARD python3 -m pytest -p no:cacheprovider --collect-only "${files[@]}" -o addopts= 2>/dev/null | sed -nE 's/^=* ?([0-9]+) tests? collected.*/\1/p')
 [ "$ran" = "$total" ] || { echo "FAILED: $ran tests ran, but there are ${total:-?}"; exit 1; }
 echo "all $ran tests ran, none failed"

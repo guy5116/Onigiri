@@ -28,4 +28,5 @@ onigiri = ["data/**/*", "boot/assets/**/*", "gui/*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"

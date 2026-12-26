@@ -128,7 +128,7 @@ class Machine(h.System):
         theme = h._theme_in(self.text(h.PLYMOUTH_CONF))
         names = ["init", "usr/bin/plymouthd", "usr/bin/plymouth", "usr/bin/sh", "usr/bin/mount", "usr/lib/systemd/systemd",
                  "usr/lib/plymouth/script.so", "usr/lib/plymouth/label-freetype.so", "usr/lib/plymouth/details.so",
-                 "usr/lib/plymouth/renderers/drm.so", "usr/share/fonts/Plymouth.ttf", "etc/plymouth/plymouthd.conf",
+                 "usr/lib/plymouth/renderers/drm.so", "usr/share/fonts/Plymouth.ttf", "usr/share/fonts/Plymouth-monospace.ttf", "etc/plymouth/plymouthd.conf",
                  "usr/lib/systemd/system/plymouth-switch-root.service", f"usr/lib/modules/{version}/kernel/nvme.ko.zst",
                  f"usr/lib/modules/{version}/kernel/dm-mod.ko.zst"]
         names += [f"{h.THEMES[1:]}/{theme}/{name}" for name in self.names(f"{h.THEMES}/{theme}")]
@@ -255,6 +255,7 @@ def build_machine(root):
         write(root, f"{FOLDER}/limine_history/{name}_sha256_abc", b"old " + name.encode())
     write(root, "/boot/limine.conf", limine_conf(machine))
     write(root, "/boot/limine.conf.old", limine_conf(machine, look=""))
+    write(root, "/usr/lib/initcpio/install/plymouth", "add_file \"$FONT\" '/usr/share/fonts/Plymouth-monospace.ttf'\n")
     return machine
 
 
@@ -813,6 +814,7 @@ def test_a_new_snapshot_entry_survives_the_way_back(factory):
 @pytest.mark.parametrize("damage, complaint", [
     (lambda names: names - {"usr/bin/plymouthd"}, "lacks"),
     (lambda names: names - {"usr/share/fonts/Plymouth.ttf"}, "lacks"),
+    (lambda names: names - {"usr/share/fonts/Plymouth-monospace.ttf"}, "lacks"),
     (lambda names: names - {"init"}, "cannot be read"),
     (lambda names: {n for n in names if not n.endswith("frame-001.png")}, "lacks"),
     (lambda names: {n for n in names if "nvme" not in n}, "drivers"),
@@ -1008,7 +1010,8 @@ def test_reasons_to_refuse(machine, reason, part):
     for command in ("check", "install"):
         reply = ask(machine, command, {part: BOTH[part]})
         assert not reply["ok"] and words in reply["error"], reply
-        assert reply["safe_to_restart"] and machine.everything() == before
+        assert reply["safe_to_restart"] is (reason != "no config")  # without a menu file the next start may fail
+        assert machine.everything() == before
     good(machine, "status")
 
 

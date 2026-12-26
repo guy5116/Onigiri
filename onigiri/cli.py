@@ -326,7 +326,14 @@ def cmd_import(ctx: Ctx, args: argparse.Namespace) -> int:
             note(f"  {clean(combo):<24} {clean(action)}")
         note("They are kept, as you asked." if args.allow_commands else
              "They are left out. If you trust whoever made it: --allow-commands")
-    theme = share.import_theme(ctx, source, allow_commands=args.allow_commands, name=args.name)
+    others = {combo: action for combo, action in (incoming.theme.get("keys.binds") or {}).items() if combo not in incoming.commands}
+    if others:
+        note(f"It also changes {len(others)} other hotkeys:")
+        for combo, action in others.items():
+            note(f"  {clean(combo):<24} {clean(action)}")
+    for warning in incoming.theme.warnings:
+        note(out.warn(f"! {clean(warning)}"))
+    theme = share.import_theme(ctx, incoming, allow_commands=args.allow_commands, name=args.name)
     say(f"Imported {out.bold(theme.slug)}. See it with: onigiri apply {theme.slug} --dry-run")
     return 0
 
@@ -545,6 +552,12 @@ def cmd_backup(ctx: Ctx, args: argparse.Namespace) -> int:
 def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
     from onigiri.boot.client import Boot
 
+    def finished(answer: dict, fallback: str) -> int:
+        say(out.good("✓ ") + clean(str(answer.get("message") or fallback)))
+        for warning in answer.get("warnings", ()):
+            note(out.warn(f"! {clean(warning)}"))
+        return 0
+
     boot = Boot(ctx, progress)
     parts = [p for p in ("menu", "splash") if getattr(args, "part", "both") in (p, "both")]
     unsupported = boot.supported()
@@ -554,7 +567,10 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
         problem = boot.helper_problem()
         say(f"helper   {out.good('installed') if not problem else problem}")
         if not problem and args.full:
-            say(json.dumps(boot.status(), indent=1))
+            answer = boot.status()
+            say(json.dumps(answer, indent=1))
+            if (answer.get("splash") or {}).get("all_kernels"):
+                say("The new splash has worked. To give it to your other kernels too: onigiri boot install --all-kernels")
         return 0
     if args.action in ("undo", "backup", "restore", "list"):
         if args.action == "list":
@@ -567,9 +583,11 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
         what = f"Bring back the boot {' and '.join(parts)} from before Onigiri?" if args.action == "undo" else f"Restore {args.id}?"
         if not confirm(what, args):
             return 1
-        answer = boot.undo(parts) if args.action == "undo" else boot.restore(args.id)
-        say(out.good("✓ ") + clean(str(answer.get("message", "Done."))))
-        return 0
+        return finished(boot.undo(parts) if args.action == "undo" else boot.restore(args.id), "Done.")
+    if args.action == "install" and args.all_kernels:
+        say("This gives your other kernels the splash that the running one already has. "
+            "After it, no boot entry has the old splash any more.")
+        return finished(boot.install(all_kernels=True), "Done.") if confirm("Go on?", args) else 1
     usable = [p for p in parts if not unsupported.get(p)]
     for part in parts:
         if unsupported.get(part):
@@ -589,16 +607,12 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
         return 0
     request = boot.build(theme, usable)
     if args.action == "check":
-        answer = boot.check(request)
-        say(clean(str(answer.get("message", "All checks passed. Nothing was changed."))))
-        return 0
+        return finished(boot.check(request), "All checks passed. Nothing was changed.")
     say("This changes how the boot " + " and ".join(usable) + " look. Your boot entries stay as they are.")
     say(out.dim("Everything is backed up and checked first. Read docs/RECOVERY.md once, ideally on your phone."))
     if not confirm("Go on?", args):
         return 1
-    answer = boot.install(request)
-    say(out.good("✓ ") + clean(str(answer.get("message", "Done."))))
-    return 0
+    return finished(boot.install(request), "Done.")
 
 
 # ---- the rest
@@ -732,6 +746,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "preview":
             sub.add_argument("--vm", action="store_true", help="start the real boot menu in a virtual machine")
         if name == "install":
+            sub.add_argument("--all-kernels", action="store_true", help="the splash for the other kernels too, after a good start")
             sub.add_argument("-y", "--yes", action="store_true")
     sub = boot.add_parser("undo", help="the look from before Onigiri")
     sub.add_argument("--part", choices=("menu", "splash", "both"), default="both")

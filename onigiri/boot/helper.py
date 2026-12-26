@@ -1319,20 +1319,21 @@ class Guards:
                           "Set ESP_PATH in /etc/default/limine to the right one.")
         esp = found[0]
         if not self.sys.is_file(f"{esp}/limine.conf"):
-            raise Refused(f"there is no limine.conf at the top of {esp}", self._lost(esp))
+            hint, safe = self._lost(esp)
+            raise Refused(f"there is no limine.conf at the top of {esp}", hint, safe)
         self.still_mounted(esp)
         return esp
 
-    def _lost(self, esp: str) -> str:
-        """No menu file. The running system does not need it, the next start does."""
+    def _lost(self, esp: str) -> tuple[str, bool]:
+        """No menu file. The running system does not need it, the next start does. Says what to do, and if a restart is safe."""
         if not self.sys.is_dir(f"{esp}/EFI/limine") and not self.sys.available("limine"):
-            return "Onigiri themes the boot menu Limine. This computer seems to start with something else."
+            return "Onigiri themes the boot menu Limine. This computer seems to start with something else.", True
         for name in ("limine.conf.onigiri-before", "limine.conf.old"):
             with contextlib.suppress(OSError):
                 if [e for e in read_entries(self.sys.read(f"{esp}/{name}") or b"") if not e.snapshot and e.key != "protocol"]:
                     return (f"Do not restart yet. Run: sudo cp {esp}/{name} {esp}/limine.conf && sync   "
-                            "Then: sudo limine-mkinitcpio")
-        return "If this computer starts with Limine, do not restart yet. Run: sudo limine-mkinitcpio"
+                            "Then: sudo limine-mkinitcpio"), False
+        return "If this computer starts with Limine, do not restart yet. Run: sudo limine-mkinitcpio", False
 
     @staticmethod
     def _repair(esp: str) -> str:
@@ -1865,12 +1866,19 @@ class SplashChange:
             self._complete(kernel, content, now, "a new boot image")
             if "usr/bin/plymouthd" not in content:
                 raise Refused("the boot images are built without Plymouth, so a splash would not show up")
-            if "usr/share/fonts/Plymouth.ttf" not in content:
-                raise Refused("the boot image would have no font, so a question for a password could not be read",
-                              "Install a font such as noto-fonts.")
+            if not self._fonts() <= content:
+                raise Refused("the boot image would lack a font, so a question for a password could not be read",
+                              "Install fonts such as noto-fonts and ttf-dejavu.")
             self.trial[kernel.name] = content
             with contextlib.suppress(OSError):
                 os.unlink(self.sys.at(output))
+
+    def _fonts(self) -> set[str]:
+        """Newer versions of Plymouth crash without the second font, and then nobody can type the password of an encrypted disk."""
+        names = ["Plymouth.ttf"]
+        if any("Plymouth-monospace.ttf" in self.sys.text(f"/usr/lib/initcpio/install/{hook}") for hook in ("plymouth", "sd-plymouth")):
+            names.append("Plymouth-monospace.ttf")
+        return {f"usr/share/fonts/{name}" for name in names}
 
     def _complete(self, kernel: Kernel, new: set[str], old: set[str], what: str) -> None:
         lost = sorted({driver_name(f) for f in old} & self.used - {driver_name(f) for f in new} - {""})
@@ -2011,7 +2019,7 @@ class SplashChange:
         if self.installing:
             trial = self.trial.get(kernel.name, set())
             needed |= {"usr/bin/plymouthd", "usr/bin/plymouth", "usr/lib/plymouth/script.so", "usr/lib/plymouth/renderers/drm.so",
-                       "usr/share/fonts/Plymouth.ttf", "etc/plymouth/plymouthd.conf"}
+                       "etc/plymouth/plymouthd.conf"} | self._fonts()
             needed |= {f for f in trial if re.fullmatch(r"usr/lib/plymouth/(text|details|label[\w-]*)\.so", f)}
             needed |= {f"{THEME[1:]}/{name}" for name in self.sys.names(THEME)}
             if "usr/lib/systemd/system/plymouth-switch-root.service" in trial:  # not there in images that start without systemd

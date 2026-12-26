@@ -114,8 +114,8 @@ class Stage:
 
     # ---- a few marked lines inside somebody else's file
     def _find_block(self, path: Path, text: str, name: str) -> tuple[int, int] | None:
-        begins = [m.start() for m in re.finditer(rf"^[^\n]*{re.escape(_BEGIN)} {re.escape(name)}\b[^\n]*$", text, re.M)]
-        ends = [m.end() for m in re.finditer(rf"^[^\n]*{re.escape(_END)} {re.escape(name)}\b[^\n]*$", text, re.M)]
+        begins = [m.start() for m in re.finditer(rf"^[^\n]*{re.escape(_BEGIN)} {re.escape(name)}(?![\w-])[^\n]*$", text, re.M)]
+        ends = [m.end() for m in re.finditer(rf"^[^\n]*{re.escape(_END)} {re.escape(name)}(?![\w-])[^\n]*$", text, re.M)]
         if not begins and not ends:
             return None
         if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:

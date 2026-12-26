@@ -132,7 +132,12 @@ class Boot:
         """All checks of a real installation, on a copy. Changes nothing."""
         return self._call("check", request=request)
 
-    def install(self, request: Mapping[str, Any]) -> dict[str, Any]:
+    def install(self, request: Mapping[str, Any] | None = None, all_kernels: bool = False) -> dict[str, Any]:
+        """all_kernels: the second step, once this computer has started well with the new splash. Needs no request."""
+        if all_kernels:
+            return self._call("install", request={"version": 1, "all_kernels": True})
+        if not request:
+            raise BootError("there is nothing to install")
         return self._call("install", request=request)
 
     def undo(self, parts: Sequence[str] = PARTS) -> dict[str, Any]:

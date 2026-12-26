@@ -214,7 +214,7 @@ def json_set(text: str, key: str, raw: str | None, indent: str = "  ") -> str:
 class App(Target):
     """A program named like its target, with its configs in ~/.config/<id>."""
 
-    section = "terminal"
+    section = "apps"
     command = ""
 
     def folder(self, ctx: Ctx) -> Path:

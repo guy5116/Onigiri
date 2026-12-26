@@ -289,3 +289,100 @@ def test_only_one_at_a_time(ctx, engine):
 def test_the_sandbox_does_not_run_commands_with_effects(ctx, tmp_path):
     assert ctx.runner.run(["touch", str(tmp_path / "x")]).ok
     assert not (tmp_path / "x").exists()
+
+
+# ---- settings: they carry no marks, so the engine remembers whose they are
+SIZE = "org.gnome.desktop.interface cursor-size"
+
+
+@pytest.fixture
+def quiet(fake, monkeypatch):
+    """The next theme has no opinion about the cursor."""
+    def render(theme, stage):
+        stage.write(stage.ctx.config / "fake/onigiri.conf", f"accent {theme['colors.accent']}\n")
+
+    return lambda: monkeypatch.setattr(fake, "render", render)
+
+
+def test_a_setting_nobody_asks_for_goes_back(ctx, engine, fake, theme, quiet):
+    values = ctx.providers["gsettings"].values
+    engine.apply(engine.plan(theme))
+    assert values[SIZE] == "30"
+    quiet()
+    plan = engine.plan(theme)
+    assert [s.after for s in plan.settings] == ["48"] and plan.of(fake)[1]
+    engine.apply(plan)
+    assert values[SIZE] == "48" and not engine.state()["originals"]
+    engine.undo()
+    assert values[SIZE] == "30" and engine.state()["originals"]
+    engine.eject()
+    assert values[SIZE] == "48"
+    engine.undo()
+    engine.undo()
+    assert values[SIZE] == "48" and not engine.state()["originals"] and engine.state()["theme"] == ""
+
+
+def test_what_the_person_chose_since_stays(ctx, engine, theme, quiet):
+    values = ctx.providers["gsettings"].values
+    engine.apply(engine.plan(theme))
+    values[SIZE] = "64"
+    quiet()
+    assert not engine.plan(theme).settings
+    engine.eject()
+    assert values[SIZE] == "64"
+
+
+def test_their_later_choice_becomes_the_original(ctx, engine, fake, theme):
+    values = ctx.providers["gsettings"].values
+    engine.apply(engine.plan(theme))
+    values[SIZE] = "64"
+    engine.apply(engine.plan(theme))
+    assert values[SIZE] == "30"
+    engine.eject()
+    assert values[SIZE] == "64"
+
+
+def test_only_the_chosen_targets_give_back(ctx, engine, fake, theme, quiet, monkeypatch):
+    engine.apply(engine.plan(theme))
+    quiet()
+    monkeypatch.setattr(e, "get_targets", lambda ids=None: [fake] if ids is None else [])
+    assert not engine.plan(theme, only=[]).settings
+
+
+def test_power_loss_after_the_last_step_is_no_failure(ctx, engine, theme, monkeypatch):
+    """The state is saved, only the journal is still there: that change is complete and must not be put back."""
+    real = fsio.remove
+
+    class Dead(BaseException):
+        pass
+
+    monkeypatch.setattr(fsio, "remove", lambda path: (_ for _ in ()).throw(Dead()) if path.name == "journal.json" else real(path))
+    with pytest.raises(Dead):
+        engine.apply(engine.plan(theme))
+    monkeypatch.undo()
+    after, fresh = tree(ctx), e.Engine(ctx)
+    assert fresh.interrupted()
+    with fresh.lock():
+        assert fresh.recover() == ""
+    assert tree(ctx) == after and not fresh.interrupted() and fresh.state()["theme"] == "test"
+
+
+def test_one_damaged_config_does_not_stop_eject(ctx, engine, fake, theme, monkeypatch):
+    engine.apply(engine.plan(theme))
+
+    class Other(Fake):
+        id, name = "other", "Other"
+
+        def eject(self, stage):
+            raise ConflictError("the Onigiri lines in ~/x are damaged", "Delete them.")
+
+    monkeypatch.setattr(e, "all_targets", lambda: (Other(), fake))
+    outcome = engine.eject()
+    assert not (ctx.config / "fake/onigiri.conf").exists()
+    assert any("Other still has" in m and "Delete them" in m for m in outcome.messages)
+
+
+def test_a_folder_in_place_of_a_file(ctx):
+    (ctx.config / "folder").mkdir()
+    with pytest.raises(OnigiriError, match="not a regular file"):
+        fsio.read_bytes(ctx.config / "folder")
