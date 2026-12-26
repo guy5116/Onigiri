@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Onigiri
+GenericName=Theme editor
+Comment=One theme for your whole niri desktop
+Exec=onigiri gui
+Icon=io.github.guy5116.onigiri
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=theme;rice;niri;wallpaper;colors;colours;terminal;hotkeys;boot;
+StartupNotify=true
