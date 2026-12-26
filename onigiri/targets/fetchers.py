@@ -429,12 +429,10 @@ class Fastfetch(Target):
         if kind == "none":
             return {"type": "none"}
         if kind == "image":
-            value = look.theme["fastfetch.logo_image"]
-            if not value:
+            path = look.theme.path("fastfetch.logo_image")
+            if not path:
                 stage.notes.append("fastfetch: the theme asks for a picture but names none. Set fastfetch.logo_image.")
                 return None
-            path = Path(value).expanduser()
-            path = path if path.is_absolute() else (look.theme.folder or Path("/")) / path
             if not path.is_file() or re.search(r"[*?\[]", str(path)):
                 stage.notes.append(f"fastfetch: cannot use {stage.ctx.tilde(path)} as the logo. The picture must exist, "
                                    "and its name must not contain * ? or [")

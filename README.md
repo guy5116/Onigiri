@@ -1,3 +1,138 @@
 # Onigiri
 
-One theme for your whole niri desktop. Work in progress.
+One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited in a window or in the terminal.
+
+![The editor](docs/images/themes.png)
+
+Pick three colours, or a picture, and Onigiri carries them everywhere: wallpaper, window borders, terminal, shell prompt, app
+launcher, bar, notifications, fetch, editor, Claude Code, and if you like the boot menu and the animation while your computer
+starts. It backs up everything before the first change, and one word takes the last change back: `onigiri undo`.
+
+## Install
+
+You need niri and Python 3.11 or newer. On Arch and CachyOS:
+
+```sh
+sudo pacman -S --needed python python-gobject gtk4 libadwaita python-pillow
+git clone https://github.com/guy5116/Onigiri
+cd Onigiri
+./install.sh
+```
+
+This copies the program to `~/.local/share/onigiri` and changes nothing on your desktop. To update, run `git pull` and
+`./install.sh` again. To remove it, run `onigiri eject` and then `./install.sh --uninstall`.
+
+## Use
+
+```sh
+onigiri                        # open the window
+onigiri list                   # 13 themes come with it
+onigiri apply ume --dry-run    # show every line that would change, and change nothing
+onigiri apply ume
+onigiri undo
+```
+
+Make it yours:
+
+```sh
+onigiri new evening --image ~/Pictures/wall.png    # colours from a picture, always readable
+onigiri set accent=#e46767 niri.border_width=3     # change the theme you use
+onigiri settings                                   # everything a theme can say
+onigiri keys set Mod+T 'spawn "kitty"'             # change a hotkey
+onigiri keys                                       # all hotkeys, and where each comes from
+```
+
+The window does the same things and shows the result while you edit.
+
+## What it themes
+
+| | |
+| --- | --- |
+| Desktop | niri (borders, gaps, corners, shadow, blur, animations, hotkeys), wallpaper, mouse cursor, icons, fonts, GTK 3 and 4, Qt |
+| Shell | Noctalia, Waybar, mako, dunst, SwayNC, swaylock, wlogout |
+| Launchers | Noctalia, fuzzel, rofi, wofi, tofi |
+| Terminals | kitty, Alacritty, foot, Ghostty, WezTerm |
+| Command line | fish, bash, zsh, Tide, Starship, fzf, ls, eza, grep, ripgrep, bat, sudo's password prompt |
+| Fetch | fastfetch, fetch |
+| Apps | Neovim, micro, Yazi, btop, cava, tmux, Zellij, Zathura, Claude Code |
+| Boot | Limine's menu, the Plymouth splash |
+
+Only what is installed is touched, and you can leave out any part: `onigiri apply ume --skip neovim`, or for good with `skip` in the
+theme. [docs/TARGETS.md](docs/TARGETS.md) says what changes in each app, [docs/THEMES.md](docs/THEMES.md) lists every setting.
+
+## Backups
+
+```sh
+onigiri backup create "before the weekend"     # all configs that Onigiri knows, at any time
+onigiri backup list
+onigiri backup diff latest                     # what going back would change
+onigiri backup restore latest                  # everything, or only: --only kitty niri
+onigiri backup export latest ~/backup.tar.gz
+```
+
+The first `apply` makes a full backup called "before Onigiri" and keeps it. Every later change is backed up as well. Backups are
+private to you (mode 0600). They leave out files that usually hold secrets, such as keys, tokens and shell history.
+
+## Why you can trust it with your configs
+
+- **Nothing is written before everything was checked.** The apps' own checkers (`niri validate`, `fish --no-execute`, kitty's parser
+  and others) look at a copy first.
+- **All or nothing.** If one file cannot be written, all of them go back. After a crash or a power cut, `onigiri recover` finishes
+  the job.
+- **Undo is exact**, byte for byte, and it will not throw away what you edited since.
+- **Your files stay yours.** Onigiri writes files of its own and adds one marked include to yours. `onigiri eject` removes all of it.
+- **Themes are data.** A theme from the internet cannot run commands or add lines to your configs. If it has hotkeys that start
+  programs, they are shown and left out unless you allow them.
+- **No network, no telemetry, no daemon.** Onigiri runs when you start it and is gone when it is done.
+
+[docs/DESIGN.md](docs/DESIGN.md) explains how this works.
+
+## Boot menu and splash
+
+![The boot menu](docs/images/boot-menu.png)
+
+`onigiri apply` never touches these. They have their own command, because a mistake here could leave you with a computer that does
+not start. Works with Limine, and with Plymouth on systems that use `limine-mkinitcpio` (CachyOS, for example).
+
+```sh
+onigiri boot preview                    # pictures of both, no password needed
+onigiri boot preview --vm               # the real menu in a virtual machine (needs qemu and edk2-ovmf)
+sudo packaging/install-boot-helper      # once: the small program that is allowed to change it
+onigiri boot check                      # every check and a trial build, without changing anything
+onigiri boot install
+onigiri boot undo
+```
+
+Your boot entries are never changed, the old look is kept on the boot partition itself, and only the kernel that is running gets the
+new splash until you have seen it work. Read [docs/BOOT.md](docs/BOOT.md) for how it works and what could still go wrong, and put
+[docs/RECOVERY.md](docs/RECOVERY.md) on your phone before you install it.
+
+## Share a theme
+
+```sh
+onigiri export evening            # evening.onigiri, with its wallpaper
+onigiri import evening.onigiri
+```
+
+Paths, your user name and the picture's metadata are left out.
+
+## Try things without risk
+
+```sh
+dev/sandbox apply ume             # works on a throwaway copy of your configs
+dev/sandbox --shell               # look around in there
+```
+
+## Developing
+
+```sh
+dev/test                          # all tests, in parallel
+dev/test niri keys                # only these
+dev/roundtrip                     # every theme on a copy of your real configs and back, compared byte for byte
+```
+
+[docs/DESIGN.md](docs/DESIGN.md) describes the parts, [docs/TARGETS.md](docs/TARGETS.md) how to add an app.
+
+## Licence
+
+[MIT](LICENSE)

@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Write docs/THEMES.md from the schema and docs/TARGETS.md's table from the targets, so that they cannot be out of date.
+
+    dev/docs          write
+    dev/docs --check  only say whether they are up to date (the tests do this)
+"""
+
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+
+from onigiri import schema  # noqa: E402
+from onigiri.targets import all_targets  # noqa: E402
+
+THEMES_HEAD = """# Writing a theme
+
+A theme is one TOML file. Three colours are enough, Onigiri derives the rest from them:
+
+```toml
+schema = 1
+name = "Evening"
+
+[colors]
+background = "#111013"
+text = "#efe9e1"
+accent = "#e5566d"
+```
+
+Your own themes are in `~/.config/onigiri/themes/<name>/theme.toml`, next to their pictures. You never have to open the file:
+`onigiri gui` and `onigiri set colors.accent=#e5566d` do the same. If you like editors better, use `onigiri edit`. It checks
+the file when you close it.
+
+Rules that hold everywhere:
+
+- **A setting that is missing is left alone.** Onigiri does not touch the font of your terminal unless the theme names one.
+- **Colours that are missing are derived** from the ones above them, and kept readable on their background.
+- Values are checked. A theme cannot put arbitrary lines into a config file.
+- `skip = ["btop", "neovim"]` at the top of the file keeps a theme away from these apps (`onigiri targets` lists the names).
+
+## Hotkeys
+
+```toml
+[keys]
+"Mod+Return" = 'spawn "kitty"'
+"Mod+Shift+S" = "screenshot"
+"Mod+Q" = "off"
+```
+
+The left side is a key combination as in niri's own config, the right side an action as in niri's own config, or `off`.
+Hotkeys in a theme belong to that theme. For hotkeys that you want with every theme, use `onigiri keys set`.
+When you import a theme from somebody else, hotkeys that start programs are left out unless you ask for them.
+
+## All settings
+
+"Derived" means that Onigiri works the value out if the theme does not have it, "left alone" that it changes nothing then.
+"""
+
+KIND = {"color": "colour", "int": "whole number", "float": "number", "bool": "true or false", "name": "name", "line": "text",
+        "path": "file", "list": "list of texts", "map": "table"}
+
+
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _values(field: schema.Field) -> str:
+    if field.choices:
+        return ", ".join(f"`{choice}`" for choice in field.choices)
+    text = KIND[field.kind]
+    if field.min is not None and field.max is not None:
+        text += f", {field.min:g} to {field.max:g}"
+    return text + (f" {field.unit}" if field.unit else "")
+
+
+def _missing(field: schema.Field) -> str:
+    if field.key in ("colors.background", "colors.text", "colors.accent"):
+        return "**required**"
+    if field.default is None:
+        return "left alone"
+    return "derived" if callable(field.default) else f"`{str(field.default).lower() if isinstance(field.default, bool) else field.default}`"
+
+
+def themes() -> str:
+    out = [THEMES_HEAD]
+    for section, fields in schema.by_section().items():
+        fields = [f for f in fields if f.kind != "map"]
+        if not fields:
+            continue
+        out += [f"### {schema.SECTIONS.get(section, section)}: `[{section}]`", "", "| Setting | What it is | Values | If missing |",
+                "| --- | --- | --- | --- |"]
+        out += [f"| `{f.name}` | {_cell('. '.join(filter(None, (f.label, f.help))))} | {_cell(_values(f))} | {_missing(f)} |" for f in fields]
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+BEGIN, END = "<!-- table: written by dev/docs -->", "<!-- end of table -->"
+
+
+def table() -> str:
+    rows = ["| App | Name | What changes |", "| --- | --- | --- |"]
+    rows += [f"| {_cell(t.name)} | `{t.id}` | {_cell(t.summary)} |" for t in all_targets()]
+    return "\n".join(rows)
+
+
+def wanted() -> dict[Path, str]:
+    targets = HERE / "docs/TARGETS.md"
+    text = targets.read_text() if targets.exists() else f"{BEGIN}\n{END}\n"
+    head, _, rest = text.partition(BEGIN)
+    return {HERE / "docs/THEMES.md": themes(), targets: f"{head}{BEGIN}\n{table()}\n{END}{rest.partition(END)[2]}"}
+
+
+def main() -> int:
+    stale = [path for path, text in wanted().items() if not path.exists() or path.read_text() != text]
+    if "--check" in sys.argv:
+        print("\n".join(f"out of date: {path.relative_to(HERE)} (run dev/docs)" for path in stale) or "up to date")
+        return bool(stale)
+    for path in stale:
+        path.write_text(wanted()[path])
+        print(f"wrote {path.relative_to(HERE)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

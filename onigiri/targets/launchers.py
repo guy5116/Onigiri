@@ -31,7 +31,7 @@ LAUNCHER_FIELDS = (
 
 class _Launcher(Target):
     section = "launcher"
-    summary = "Colours; font, size, place and layout if the theme sets them"
+    summary = "Colours; font, size, place and layout if the theme sets them."
 
     def folder(self, ctx: Ctx) -> Path:
         return ctx.config / self.id

@@ -43,7 +43,7 @@ and shows a plain menu.
 small files that limit how long systemd waits for a stuck splash. Then Limine's own tool builds the boot image again.
 
 - Only the **running** kernel gets the new splash. Your other kernel keeps the old one until you have restarted, seen the new one,
-  and ask for the rest. So there is always an entry that is known to start.
+  and ask for the rest with `onigiri boot install --all-kernels`. So there is always an entry that is known to start.
 - A question for your disk password is always drawn on its own dark or light panel, in a colour that stands out from it, whatever
   the theme says. It also says when Caps Lock is on. `Esc` switches to plain text.
 

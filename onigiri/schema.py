@@ -257,17 +257,18 @@ CORE_FIELDS: tuple[Field, ...] = (
 
 @lru_cache(maxsize=1)
 def fields() -> dict[str, Field]:
-    """Every known setting, core ones first."""
+    """Every known setting, in the order in which people see them."""
     from onigiri import targets
     from onigiri.boot.fields import BOOT_FIELDS
 
-    found: dict[str, Field] = {f.key: f for f in (*CORE_FIELDS, *BOOT_FIELDS)}
-    for target in targets.all_targets():
-        for f in target.fields:
+    found: dict[str, Field] = {f.key: f for f in CORE_FIELDS}
+    for owner, more in (*((f"target {t.id}", t.fields) for t in targets.all_targets()), ("boot", BOOT_FIELDS)):
+        for f in more:
             if f.key in found:
-                raise ValueError(f"{f.key} is defined twice (again in target {target.id})")
+                raise ValueError(f"{f.key} is defined twice (again in {owner})")
             found[f.key] = f
-    return found
+    order = list(SECTIONS)
+    return dict(sorted(found.items(), key=lambda item: order.index(item[1].section)))
 
 
 def field(key: str) -> Field:

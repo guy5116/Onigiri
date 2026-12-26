@@ -193,7 +193,7 @@ class Kitty(_Terminal):
     name = "kitty"
     program = "kitty"
     own_name = "onigiri.conf"
-    summary = "Colours, tabs and borders; font, padding, opacity and cursor if the theme sets them"
+    summary = "Colours, tabs and borders; font, padding, opacity and cursor if the theme sets them."
     fields = TERMINAL_FIELDS
 
     def folder(self, ctx: Ctx) -> Path:
@@ -468,7 +468,7 @@ class Alacritty(_Terminal):
     name = "Alacritty"
     program = "alacritty"
     own_name = "onigiri.toml"
-    summary = "Colours; font, padding, opacity and cursor if the theme sets them"
+    summary = "Colours; font, padding, opacity and cursor if the theme sets them."
 
     def main(self, ctx: Ctx) -> Path:
         places = (ctx.config / "alacritty/alacritty.toml", ctx.config / "alacritty.toml", ctx.home / ".alacritty.toml")
@@ -571,7 +571,7 @@ class Foot(_Terminal):
     name = "foot"
     program = "foot"
     own_name = "onigiri.ini"
-    summary = "Colours; font, padding, opacity and cursor if the theme sets them"
+    summary = "Colours; font, padding, opacity and cursor if the theme sets them."
     restart = "Open a new foot window to see the change. If you use footclient, restart the foot server."
 
     def render(self, theme: Theme, stage: Stage) -> None:
@@ -634,7 +634,7 @@ class Ghostty(_Terminal):
     name = "Ghostty"
     program = "ghostty"
     own_name = "onigiri.conf"
-    summary = "Colours; font, padding, opacity and cursor if the theme sets them"
+    summary = "Colours; font, padding, opacity and cursor if the theme sets them."
 
     def main(self, ctx: Ctx) -> Path:
         """Ghostty 1.2.3 renamed the file. Both are read, the new one last."""
@@ -711,7 +711,7 @@ class WezTerm(_Terminal):
     name = "WezTerm"
     program = "wezterm"
     own_name = "onigiri.lua"
-    summary = "Colours and tabs; font, padding, opacity and cursor if the theme sets them"
+    summary = "Colours and tabs; font, padding, opacity and cursor if the theme sets them."
 
     def main(self, ctx: Ctx) -> Path:
         old = ctx.home / ".wezterm.lua"  # wins over the other if both exist

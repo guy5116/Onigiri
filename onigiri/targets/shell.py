@@ -264,6 +264,12 @@ def _wrap(items: Iterable[str], indent: str, width: int = 116) -> str:
     return f" \\\n{indent}".join(lines)
 
 
+def _sudo_prompt(look: Look, escape: str) -> str:
+    """For printf. Only the colours come from the theme: nobody else gets to write words next to a password prompt."""
+    dot, word, rest = (f"{escape}[{c.sgr(color)}m" for color in (look.accent, look.text, look.muted))
+    return f"{dot}● {word}sudo{rest}  password for %%p {escape}[0m"
+
+
 def fish_file(look: Look) -> str:
     out = [f"# {HEADER}", ""]
     for title, colors in _fish_colors(look):
@@ -281,6 +287,8 @@ def fish_file(look: Look) -> str:
     out += ["# fzf: your other options stay as they are", f"set -l fzf '{_fzf_colors(look)}'",
             f"set -l rest \"$(string replace -ra -- '{_OURS_FISH}' '' \"$FZF_DEFAULT_OPTS\")\"",
             "set -gx FZF_DEFAULT_OPTS (string trim -- \"$rest $fzf\" | string collect)", ""]
+    if look.theme["prompt.sudo"]:
+        out += ["# sudo asks for the password in these colours", f"set -gx SUDO_PROMPT (printf '{_sudo_prompt(look, chr(92) + 'e')}')", ""]
     out += ["# open shells notice a new theme at their next prompt",
             "set -g __onigiri_file (status filename)",
             "set -g __onigiri_time (path mtime -- $__onigiri_file)",
@@ -309,6 +317,10 @@ class Fish(Target):
     name = "fish"
     section = "terminal"
     summary = "Colours of the command line and completions in fish, and of ls, eza, grep, bat and fzf started from it."
+    fields = (
+        Field("prompt.sudo", "bool", "sudo in the theme's colours",
+              "sudo asks for your password with a coloured dot. For fish, bash and zsh."),
+    )
 
     def _paths(self, ctx: Ctx) -> tuple[Path, Path]:
         return ctx.config / "fish/config.fish", ctx.config / "fish/onigiri.fish"
@@ -385,6 +397,9 @@ def sh_file(look: Look) -> str:
         *(f"FZF_DEFAULT_OPTS=${{FZF_DEFAULT_OPTS%%{_OURS_SH.format(base)}}}" for base in ("dark", "light")),
         "FZF_DEFAULT_OPTS=${FZF_DEFAULT_OPTS% }",
         f'export FZF_DEFAULT_OPTS="${{FZF_DEFAULT_OPTS:+$FZF_DEFAULT_OPTS }}{_fzf_colors(look)}"', "",
+        *(["# sudo asks for the password in these colours",
+           f"SUDO_PROMPT=\"$(printf '{_sudo_prompt(look, chr(92) + '033')}')\"", "export SUDO_PROMPT", ""]
+          if look.theme["prompt.sudo"] else []),
         "# the plugins zsh-syntax-highlighting and zsh-autosuggestions",
         'if [ -n "${ZSH_VERSION:-}" ]; then', "  typeset -gA ZSH_HIGHLIGHT_STYLES",
         *styles,

@@ -82,13 +82,16 @@ class Theme:
         """The 16 terminal colours."""
         return [self.get(f"terminal.color{i}") for i in range(16)]
 
-    def wallpaper(self) -> Path | None:
-        """The wallpaper as an absolute path. It may not exist; the wallpaper target complains about that."""
-        value = self.get("wallpaper.path")
+    def path(self, key: str) -> Path | None:
+        """A picture the theme names, as an absolute path. It may not exist; whoever uses it complains about that."""
+        value = self.get(key)
         if not value:
             return None
         path = Path(value).expanduser()
         return path if path.is_absolute() else (self.folder or BUILTIN_DIR) / path
+
+    def wallpaper(self) -> Path | None:
+        return self.path("wallpaper.path")
 
     def with_values(self, changes: dict[str, Any]) -> Theme:
         """A changed copy. A value of None removes the setting."""
@@ -253,19 +256,31 @@ class Library:
 
     def save(self, theme: Theme) -> Theme:
         path = self._user_file(theme.slug)
-        # Relative wallpapers belong to a folder. When the theme moves to a new one, the image comes along.
-        source = theme.wallpaper()
-        value = theme.values.get("wallpaper.path")
-        if value and not Path(value).expanduser().is_absolute() and theme.folder != path.parent and source and source.is_file():
-            destination = path.parent / Path(value).name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if not destination.exists() or not destination.samefile(source):
-                shutil.copyfile(source, destination)
-            theme = replace(theme, values={**theme.values, "wallpaper.path": destination.name}, _cache={})
+        if theme.folder != path.parent:
+            theme = replace(theme, values={**theme.values, **self._bring_pictures(theme, path.parent)}, _cache={})
         text = dump(theme)
         saved = parse(text, theme.slug, folder=path.parent)  # never store something we could not load again
         fsio.atomic_write(path, text.encode())
         return saved
+
+    @staticmethod
+    def _bring_pictures(theme: Theme, folder: Path) -> dict[str, str]:
+        """Relative paths belong to a theme's folder. When it moves to a new one, the pictures come along."""
+        moved: dict[str, str] = {}
+        for key, value in theme.values.items():
+            if schema.field(key).kind != "path" or Path(value).expanduser().is_absolute():
+                continue
+            source = theme.path(key)
+            if not source or not source.is_file():
+                continue
+            name = source.name
+            if name in moved.values() and theme.path(next(k for k, v in moved.items() if v == name)) != source:
+                name = f"{key.replace('.', '-')}-{name}"  # two pictures of the same name from different places
+            folder.mkdir(parents=True, exist_ok=True)
+            if not (folder / name).exists() or not (folder / name).samefile(source):
+                shutil.copyfile(source, folder / name)
+            moved[key] = name
+        return moved
 
     def create(self, name: str, source: Theme) -> Theme:
         slug = slugify(name)

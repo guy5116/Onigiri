@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from onigiri import color as c
 from onigiri.boot import helper
 from onigiri.errors import BootError, OnigiriError
-from onigiri.theme import BUILTIN_DIR, Theme
+from onigiri.theme import Theme
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -204,13 +204,10 @@ def _photo(theme: Theme, size: tuple[int, int], paper: str, dim: float) -> Image
 
     from onigiri import images
 
-    value = theme.get("boot.wallpaper")
-    path = Path(value).expanduser() if value else theme.wallpaper()
+    path = theme.path("boot.wallpaper") or theme.wallpaper()
     if path is None:
         raise BootError("the boot menu wants a wallpaper, but this theme has none",
                         "Set boot.wallpaper, or pick another picture: onigiri set boot.menu_style=hills")
-    if not path.is_absolute():
-        path = (theme.folder or BUILTIN_DIR) / path
     images.check_image(path)
     Image = pillow()
     try:

@@ -101,3 +101,26 @@ def test_field_lookup():
         schema.field("colours.accent")
     assert "colors.accent" in error.value.hint
     assert schema.field("terminal.cursor_blink").parse("yes") is True
+
+
+def test_every_picture_moves_along(ctx, tmp_path):
+    folder = tmp_path / "pack"
+    (folder / "sub").mkdir(parents=True)
+    for name, data in {"a.png": b"one", "sub/a.png": b"two"}.items():
+        (folder / name).write_bytes(data)
+    source = t.parse(MINIMAL + '[wallpaper]\npath = "a.png"\n[boot]\nwallpaper = "sub/a.png"\n[fastfetch]\nlogo_image = "a.png"\n',
+                     "pack", folder=folder)
+    saved = t.Library(ctx).create("Copy", source)
+    found = {key: saved.path(key) for key in ("wallpaper.path", "boot.wallpaper", "fastfetch.logo_image")}
+    assert [path.read_bytes() for path in found.values()] == [b"one", b"two", b"one"]
+    assert all(path.is_relative_to(ctx.user_themes) for path in found.values())
+    assert t.Library(ctx).save(saved).values == saved.values  # saving again in the same place moves nothing
+
+
+def test_the_documentation_is_up_to_date():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    done = subprocess.run([sys.executable, Path(__file__).parent.parent / "dev/docs", "--check"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr

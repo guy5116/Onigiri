@@ -7,10 +7,12 @@ This page is the contract between the parts. Read it before changing any of them
 
 1. **Nothing is written before everything was checked.** Targets describe results on a `Stage`; apps' own checkers
    (`niri validate`, kitty's parser, `fish --no-execute`...) look at a copy.
-2. **All or nothing.** If one write fails, all are put back. If the power goes out, the next start puts things back.
+2. **All or nothing.** If one write fails, all are put back. If the power goes out, the next start puts things back. A change
+   counts as done at the moment `state.json` is replaced, which is the last step.
 3. **Undo is exact**, byte for byte, and refuses to lose edits made since.
 4. **Your files stay yours.** Onigiri writes its own files and hooks them in with one marked include. Where an app has no
-   includes, single values are changed in place.
+   includes, single values are changed in place, and the old ones kept in `~/.config/onigiri/before/<target>.json`. Desktop settings
+   (gsettings, Noctalia, Tide) go back to what they were as soon as a theme has no opinion about them, see `Engine._give_back`.
 5. **None means "leave alone".** A colour palette never changes your font, gaps, or hotkeys by accident.
 6. **Themes are data, never code.** Values are checked against narrow types before they reach a config. Hotkeys are the one
    place where a theme could start programs, so they are stripped on import unless you allow them.
@@ -54,6 +56,10 @@ class Bind:
     origin: str       # "config", "theme" or "you"
     source: str = ""  # "~/.config/niri/cfg/keybinds.kdl:12" for origin "config"
     replaces: str = ""  # the action that the config has for this combo, if overridden
+    options: tuple[tuple[str, Plain], ...] = ()  # repeat=false, allow-when-locked=true...
+
+DISABLED = "off"                                    # the action that turns a key off
+ACTIONS: dict[str, Action]                          # what niri can do, for pickers: arguments, title, group
 
 def normalize_combo(combo: str) -> str              # canonical, for comparing: aliases, order, case. Super == Mod
 def check_combo(combo: str) -> str                  # tidy spelling, or ThemeError
@@ -68,15 +74,23 @@ class KeyStore:                                     # your own overrides, ~/.con
     def disable(self, combo: str) -> None
     def unset(self, combo: str) -> bool             # forget the override; the config's own bind is back
 def warnings(ctx, binds) -> list[str]               # e.g. nothing opens a terminal any more, two binds for one key
+def describe(action: str) -> str                    # "Close the window"
+def overrides(ctx, theme) -> list[Bind]             # what has to be written so that niri behaves like effective_binds
+def to_kdl(bind: Bind) -> str
 ```
 
+`config_binds`, `effective_binds` and `warnings` raise `OnigiriError` if niri's config is broken. Show the message.
+
 niri facts (26.04): a later include overrides earlier sections and binds; an empty bind is an error, so "off" is a bind that
-does nothing; `Mod+q` and `Super+Q` count as different binds for niri although they are the same key in a normal session.
+does nothing (niri still catches the key, so apps do not get it). `Mod+q` and `Super+Q` are the same key in a normal session; niri
+accepts both and the first one in the config wins, so overrides are written with the spelling that the config uses. niri removes
+`NIRI_CONFIG` from the environment of what it starts: whoever uses it has to set it for Onigiri too.
 
 ### images.py
 
 ```python
-def palette(path: Path, mode: str | None = None) -> dict[str, str]   # "colors.*" values, contrast already ensured
+def palette(path: Path, mode: str | None = None) -> dict[str, str]   # "colors.*" and "terminal.color0..15", contrast ensured
+def clean_copy(source: Path | bytes) -> tuple[bytes, str]            # re-encoded without metadata, and its file ending
 def thumbnail(ctx, path: Path, width: int) -> Path | None            # cached PNG
 def check_image(path: Path) -> tuple[int, int]                       # size, or ThemeError. Limits pixels before decoding
 ```
@@ -85,8 +99,8 @@ def check_image(path: Path) -> tuple[int, int]                       # size, or 
 
 ```python
 def export_theme(ctx, slug: str, destination: Path) -> Path          # <slug>.onigiri, a zip: theme.toml + wallpaper
-def inspect_theme(ctx, source: Path) -> Incoming                     # .theme, .commands (hotkeys that run programs), .wallpaper
-def import_theme(ctx, source: Path, *, allow_commands=False, name: str | None = None) -> Theme
+def inspect_theme(ctx, source: Path) -> Incoming     # .theme (with .warnings), .commands (hotkeys that run programs), .wallpaper
+def import_theme(ctx, source: Path | Incoming, *, allow_commands=False, name: str | None = None) -> Theme
 ```
 
 ### boot
@@ -101,11 +115,18 @@ The request comes as JSON on stdin and never contains a path or a script:
 ```json
 {"version": 1,
  "menu":   {"settings": {"interface_branding": "onigiri", "term_palette": "..."}, "files": {"wallpaper.png": "<base64>", "font.f16": "<base64>"}},
- "splash": {"params": {"style": "onigiri", "fps": 25}, "files": {"bg.png": "<base64>", "frame-00.png": "<base64>"}}}
+ "splash": {"params": {"fps": 25, "loop_from": 20}, "files": {"background.png": "<base64>", "frame-000.png": "<base64>"}}}
 ```
 
+Unknown names are refused. Besides the frames, a splash may have `background.png`, `logo.png` and `bullet.png`. After the first
+start with a new splash, `{"version": 1, "all_kernels": true}` gives it to the other kernels as well.
+
 `menu` or `splash` may be missing or null: that part is then left alone. Answers are lines of JSON: any number of
-`{"progress": "text"}`, then exactly one `{"ok": true, ...}` or `{"ok": false, "error": "...", "hint": "...", "safe_to_restart": true}`.
+`{"progress": "text"}`, then exactly one `{"ok": true, "warnings": [...], ...}` or
+`{"ok": false, "error": "...", "hint": "...", "safe_to_restart": true}`.
+
+The client compares the installed helper with the one in the package. Whenever `helper.py` changes, people have to run
+`sudo packaging/install-boot-helper` again; say so in the release notes.
 
 `boot/client.py`:
 
@@ -115,11 +136,12 @@ class Boot:
     def helper_problem(self) -> str | None         # None if installed, root-owned, right version; else what to do
     def supported(self) -> dict[str, str | None]   # {"menu": None, "splash": "plymouth is not installed"}
     def build(self, theme, parts=("menu", "splash")) -> dict      # the request above; pure, no root, no writing
-    def status(self) -> dict; def check(self, request) -> dict; def install(self, request) -> dict
+    def status(self) -> dict; def check(self, request) -> dict
+    def install(self, request=None, all_kernels=False) -> dict
     def undo(self, parts) -> dict; def backup(self, note="") -> dict; def backups(self) -> list[dict]; def restore(self, id) -> dict
     def preview_menu(self, theme, size=(1920, 1080)) -> Path          # drawn picture of the menu
     def preview_splash(self, theme, size=(1280, 720)) -> tuple[list[Path], float]   # frames, frames per second
-    def vm_preview(self, request, seconds=6) -> Path                # the real Limine in QEMU, screenshot; no root
+    def vm_preview(self, request, seconds=30) -> Path               # the real Limine in QEMU, screenshot; no root
 ```
 
 ### Theme settings added by targets

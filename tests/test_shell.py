@@ -1,6 +1,7 @@
 """fish, bash, zsh, Tide, Starship and ripgrep: the results are read back by the programs themselves where they exist."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -393,3 +394,19 @@ def test_ripgrep_without_config(ctx, home, installed):
     installed("rg")
     assert "no config" in get_targets(["ripgrep"])[0].detect(ctx)
     assert apply(ctx, "ripgrep", make()).file_changes() == []
+
+
+@pytest.mark.parametrize("shell", ["fish", "bash", "zsh"])
+def test_sudo_prompt(ctx, theme, tmp_path, shell):
+    """Only on request, and it survives printf in every shell."""
+    if not shutil.which(shell):
+        pytest.skip(f"{shell} is not installed")
+    from onigiri.targets import shell as target
+
+    assert "SUDO_PROMPT" not in target.fish_file(target.Look(theme)) + target.sh_file(target.Look(theme))
+    look = target.Look(theme.with_values({"prompt.sudo": True}))
+    file = tmp_path / "colours"
+    file.write_text(target.fish_file(look) if shell == "fish" else target.sh_file(look))
+    done = subprocess.run([shell, *(["--no-config"] if shell == "fish" else ["-f"] if shell == "zsh" else ["--norc"]), "-c",
+                           f'. "{file}"; printf %s "$SUDO_PROMPT"'], capture_output=True, text=True, env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]})
+    assert done.stdout.startswith("\x1b[38;2;") and "● " in done.stdout and "password for %p \x1b[0m" in done.stdout, done.stderr
