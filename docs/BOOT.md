@@ -39,11 +39,13 @@ and after. A theme cannot say anything about the timeout, the default entry, the
 to it, `onigiri-menu.png` and `onigiri-menu.f16`, and `limine.conf` holds their checksums: if one gets damaged, Limine leaves it out
 and shows a plain menu.
 
-**Splash.** A theme folder in `/usr/share/plymouth/themes/onigiri`, the line `Theme=` in `/etc/plymouth/plymouthd.conf`, and eight
+**Splash.** A theme folder in `/usr/share/plymouth/themes/onigiri`, the line `Theme=` in `/etc/plymouth/plymouthd.conf`, and nine
 small files that limit how long systemd waits for a stuck splash. Then Limine's own tool builds the boot image again.
 
 - Only the **running** kernel gets the new splash. Your other kernel keeps the old one until you have restarted, seen the new one,
-  and ask for the rest with `onigiri boot install --all-kernels`. So there is always an entry that is known to start.
+  and ask for the rest with `onigiri boot install --all-kernels`. So there is an entry that is known to start. **Restart once before
+  you install updates:** the splash is a setting of the whole system, and an update that rebuilds the boot images of all kernels
+  gives it to the other one as well.
 - A question for your disk password is always drawn on its own dark or light panel, in a colour that stands out from it, whatever
   the theme says. It also says when Caps Lock is on. `Esc` switches to plain text.
 
@@ -54,7 +56,8 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
    protected by a checksum inside Limine or measured by the TPM, a boot file is damaged already, there is not enough room.
 2. **Try.** A complete boot image is built in `/var/tmp`. If that fails, or if it would lack a driver that is in use, it ends here.
 3. **Copy.** Everything that may change is copied, boot images included. The original look is kept in
-   `limine.conf.onigiri-before` and in `/var/lib/onigiri/boot`, and it is never overwritten with one of ours.
+   `limine.conf.onigiri-before` and in `/var/lib/onigiri/boot`, and it is never overwritten with one of ours. While a boot image is
+   built, `limine.conf.onigiri-copy` holds the menu file as it was a moment ago.
 4. **Change.** No restart, sleep or switching off meanwhile. Each file is written next to the old one, checked, and swapped in.
 5. **Check.** Every file that an entry points to has to be there and match its checksum. The new boot image has to contain what the
    old one and the trial had.
@@ -71,7 +74,8 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
   it, with or without Onigiri.
 - **A graphics driver and the splash do not get along.** The time limits let the start go on, and the word `splash` can be deleted in
   the menu for one start.
-- **You turn on Secure Boot, config enrolling or unified images later.** Run `onigiri boot undo` first.
+- **You turn on Secure Boot, config enrolling or unified images later.** Run `onigiri boot undo` first. If you forget it, `undo` still
+  takes back the splash, but leaves a protected menu alone.
 
 ## Who is kept out
 
@@ -86,7 +90,8 @@ The helper runs as root, so the question is what a program that runs as *you* co
 - **The splash is a program, so it is not taken from a theme.** Its script comes from a template inside the helper. Themes from the
   internet choose the numbers in it, nothing more.
 - **It cannot prepare the ground.** The helper starts with an empty environment, a fixed search path and its own limits, resets
-  ignored signals, does not follow links, and does not start at all if somebody other than root could change it.
+  ignored signals, makes sure that it is not told a wrong kind of computer, does not follow links, and does not start at all if
+  somebody other than root could change it.
 - **What remains:** somebody who has your password, or who can change what you see on the screen, can of course install an ugly or
   misleading *look*. They could do worse with that password. The boot entries stay out of reach here in any case.
 
@@ -95,6 +100,7 @@ The helper runs as root, so the question is what a program that runs as *you* co
 | | |
 |---|---|
 | `limine.conf.onigiri-before` | the menu file from before Onigiri, next to the real one |
+| `limine.conf.onigiri-copy` | the menu file from right before the boot image was built. Left behind only after a power cut |
 | `/var/lib/onigiri/boot/original` | the old look of the menu and the old `plymouthd.conf` |
 | `/var/lib/onigiri/boot/backups` | your backups and the last ten automatic ones. Only the look, never entries or kernels |
 | `/var/tmp/onigiri-boot-*` | copies during a change. Left behind only if something could not be put back |

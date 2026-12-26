@@ -15,7 +15,7 @@ One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited 
 | ✅ | Window: themes, colours, hotkeys, boot, backups | built, see the pictures |
 | ✅ | 13 themes, about 40 programs | done |
 | 🔧 | Repairs after the first review: engine, themes, window | in work |
-| 🔧 | Boot menu and splash | two serious faults found, repairs being tested. **Do not install this part yet** |
+| 🔧 | Boot menu and splash | the faults found in two reviews are repaired, last check in a virtual machine is running. **Do not install this part yet** |
 | ⬜ | First try on a real desktop and a real start | not begun |
 
 Want to look? `dev/sandbox gui` opens the window on a throwaway copy of your settings.

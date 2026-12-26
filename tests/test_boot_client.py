@@ -329,7 +329,7 @@ def test_calls_are_plain_arguments(ctx, monkeypatch):
 
     def talk(self, argv, action, payload):
         calls.append((argv, json.loads(payload)))
-        return {"ok": True, "backup": "20260101-120000", "backups": [{"id": "20260101-120000"}, {"id": "../x"}, "junk"]}
+        return {"ok": True, "id": "20260101-120000", "backups": [{"id": "20260101-120000"}, {"id": "../x"}, "junk"]}
 
     monkeypatch.setattr(Boot, "_talk", talk)
     boot = Boot(ctx)

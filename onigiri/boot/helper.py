@@ -23,11 +23,11 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
 import json
-import mmap
 import os
 import re
 import resource
@@ -63,7 +63,7 @@ KEEP_AUTOMATIC = 10  # backups made before a change; the ones you make yourself 
 THEMES = "/usr/share/plymouth/themes"
 THEME = f"{THEMES}/onigiri"
 PLYMOUTH_CONF = "/etc/plymouth/plymouthd.conf"
-LIMIT_UNITS = ("switch-root", "read-write", "quit-wait", "switch-root-initramfs", "reboot", "poweroff", "halt", "kexec")
+LIMIT_UNITS = ("start", "switch-root", "read-write", "quit-wait", "switch-root-initramfs", "reboot", "poweroff", "halt", "kexec")
 LIMITS = {unit: f"/etc/systemd/system/plymouth-{unit}.service.d/onigiri.conf" for unit in LIMIT_UNITS}
 
 
@@ -348,7 +348,7 @@ class System:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise Refused(busy, "Wait a minute and try again.") from None
+                        raise Refused(busy, "Do not restart yet. Wait a minute and try again.", safe=False) from None
                     time.sleep(0.1)
             yield
         finally:
@@ -441,7 +441,7 @@ def clean_png(data: bytes, name: str, largest: tuple[int, int]) -> Picture:
     if color == 3:
         if not palette or len(palette) % 3 or len(palette) > 768:
             raise bad("its palette is damaged")
-        extra.append((b"PLTE", palette))
+        extra.append((b"PLTE", palette.ljust(768, b"\0")))  # all 256 colours, so no pixel can point behind its end
     if b"tRNS" in chunks and color != 6:
         if len(chunks[b"tRNS"]) != 6 if color == 2 else not 0 < len(chunks[b"tRNS"]) <= len(palette) // 3:
             raise bad("its transparency is damaged")
@@ -649,6 +649,8 @@ def splash_theme(value: Any) -> dict[str, bytes]:
     for name, data in sorted(files.items()):
         largest = {"background.png": (3840, 2160), "bullet.png": (64, 64)}.get(name, FRAME_SIZE)
         pictures[name] = clean_png(data, name, largest)
+        if name == "background.png" and not 1 / 4 <= pictures[name].width / pictures[name].height <= 4:
+            raise Refused("the background picture is too narrow")  # enlarged to cover the screen it would need gigabytes
         if name in frames:
             first = pictures[frames[0]]
             if (pictures[name].width, pictures[name].height) != (first.width, first.height):
@@ -1046,6 +1048,16 @@ def digest(files: dict[str, bytes]) -> str:
 # By default these steps wait for the splash program forever. If it is stuck, it is ended and the start goes on. None of them
 # runs while the disk password is asked. When switching off there are only 5 seconds, because systemd itself gets stuck once
 # the splash has not read about 19 KB of its messages.
+LIMIT_LOAD = f"""\
+# {HEADER}
+# A splash that hangs while it is loaded would stop the start for good, before the disk password is asked: end it. Without its
+# pid file, systemd asks for the password on the text screen.
+[Service]
+TimeoutStartSec=20
+TimeoutStopSec=2
+SendSIGKILL=yes
+ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || rm -f /run/plymouth/pid'
+"""
 LIMIT_START = f"""\
 # {HEADER}
 # Do not wait forever for a stuck splash: after 15 seconds end it, so that the start goes on.
@@ -1172,6 +1184,7 @@ class Report:
     failed: list[str] = field(default_factory=list)  # a normal entry would not start
     warned: list[str] = field(default_factory=list)  # old snapshots
     good: list[str] = field(default_factory=list)  # titles
+    elsewhere: bool = False  # some normal entries point to another partition, which is not looked at
     damaged: set[str] = field(default_factory=set)  # files behind the failures
 
 
@@ -1211,7 +1224,12 @@ class BootFiles:
             self._images[checksum] = listed is not None and "init" in listed
         return "" if self._images[checksum] else "cannot be read as a boot image"
 
-    def report(self, conf: bytes, snapshots: bool = True) -> Report:
+    def not_enrolled(self, conf: bytes) -> list[str]:
+        """Copies of Limine that carry the checksum of another limine.conf. They stop before they show any menu."""
+        return [path for path, checksum in enrolled_checksums(self.sys, self.esp).items()
+                if checksum != hashlib.blake2b(conf).hexdigest()]
+
+    def report(self, conf: bytes, snapshots: bool = True, enrolled: bool = True) -> Report:
         result = Report()
         machine = machine_id(self.sys)
         wanted: dict[str, list[tuple[Entry, str]]] = {}
@@ -1223,6 +1241,8 @@ class BootFiles:
             if entry.key.endswith("path") and value.startswith("boot():/") and (snapshots or not entry.snapshot):
                 name, _, checksum = value.removeprefix("boot():").partition("#")
                 wanted.setdefault(self.esp.rstrip("/") + name, []).append((entry, checksum.lower()))
+            elif entry.key.endswith("path") and not entry.snapshot:
+                result.elsewhere = True
         with ThreadPoolExecutor(4) as pool:
             seen = dict(zip(wanted, pool.map(self.look_into, wanted)))
         for path, uses in wanted.items():
@@ -1252,7 +1272,53 @@ class BootFiles:
         result.failed = sorted(set(result.failed))
         if not kernels:
             result.failed.append("limine.conf has no entry that could be started")
+        if enrolled:
+            result.failed += [" ".join(wrongly_enrolled(path)) for path in self.not_enrolled(conf)]
         return result
+
+
+def efi_files(system: System, esp: str) -> list[str]:
+    found = []
+    for name in system.names(esp):
+        if name.lower() == "efi":
+            base = system.at(f"{esp}/{name}")
+            for folder, folders, files in os.walk(base):
+                inside = os.path.relpath(folder, base)
+                if inside.count("/") >= 3:
+                    folders.clear()
+                found += [os.path.normpath(f"{esp}/{name}/{inside}/{file}") for file in files]
+    return sorted(found)
+
+
+def enrolled_checksums(system: System, esp: str) -> dict[str, str]:
+    """Limine can carry a checksum of limine.conf inside itself. Which of its files do, and which checksum is it?"""
+    found = {}
+    for path in efi_files(system, esp):
+        if path.lower().endswith(".efi"):
+            with contextlib.suppress(OSError):  # nor could the firmware start it. Read, not mapped: a bad sector would end us there
+                checksum = _built_in(system.at(path))
+                if checksum.strip(b"0\0"):
+                    found[path] = checksum.decode("ascii", "replace").lower()
+    return found
+
+
+def wrongly_enrolled(path: str) -> tuple[str, str]:
+    """Limine's own tool looks after EFI/limine only. Another copy can start again once the checksum is taken out."""
+    own = "/efi/limine/" in path.lower()
+    return (f"{path} has the checksum of another limine.conf built in, so it would not start.",
+            "This repairs it: sudo limine-enroll-config" if own else f"This takes it out: sudo limine enroll-config --reset {path}")
+
+
+def _built_in(file: Path) -> bytes:
+    mark, seen = b"++CONFIG_B2SUM_SIGNATURE++", b""
+    with open(file, "rb") as handle:
+        while block := handle.read(MB):
+            seen = seen[-len(mark) - 128:] + block
+            start = seen.find(mark)
+            if start >= 0:
+                seen += handle.read(len(mark) + 128)
+                return seen[start + len(mark):start + len(mark) + 128]
+    return b""
 
 
 def machine_id(system: System) -> str:
@@ -1290,7 +1356,8 @@ class Guards:
                 for fd in self.sys.names(f"/proc/{process}/fd"):
                     with contextlib.suppress(OSError):
                         if os.readlink(self.sys.at(f"/proc/{process}/fd/{fd}")) == lock:
-                            raise Refused("a package update is running", "Let it finish, then try again.")
+                            raise Refused("a package update is running", "Do not restart yet. Let it finish, then try again.",
+                                          safe=False)
 
     def battery(self) -> None:
         for name in self.sys.names("/sys/class/power_supply"):
@@ -1328,11 +1395,15 @@ class Guards:
         """No menu file. The running system does not need it, the next start does. Says what to do, and if a restart is safe."""
         if not self.sys.is_dir(f"{esp}/EFI/limine") and not self.sys.available("limine"):
             return "Onigiri themes the boot menu Limine. This computer seems to start with something else.", True
-        for name in ("limine.conf.onigiri-before", "limine.conf.old"):
+        found = {}
+        for name in ("limine.conf.onigiri-copy", "limine.conf.onigiri-before", "limine.conf.old"):
             with contextlib.suppress(OSError):
-                if [e for e in read_entries(self.sys.read(f"{esp}/{name}") or b"") if not e.snapshot and e.key != "protocol"]:
-                    return (f"Do not restart yet. Run: sudo cp {esp}/{name} {esp}/limine.conf && sync   "
-                            "Then: sudo limine-mkinitcpio"), False
+                data = self.sys.read(f"{esp}/{name}") or b""
+                if [e for e in read_entries(data) if not e.snapshot and e.key != "protocol"]:
+                    found[name] = len(BootFiles(self.sys, esp).report(data, snapshots=False, enrolled=False).good)
+        if found:  # any of them may be old. The first one of those that start the most
+            return (f"Do not restart yet. Run: sudo cp {esp}/{max(found, key=found.get)} {esp}/limine.conf && sync   "
+                    "Then: sudo limine-mkinitcpio"), False
         return "If this computer starts with Limine, do not restart yet. Run: sudo limine-mkinitcpio", False
 
     @staticmethod
@@ -1345,7 +1416,7 @@ class Guards:
 
     def second_config(self, esp: str) -> None:
         """Limine takes the first limine.conf it finds, and the one at the top of the partition comes last."""
-        found = [path for path in self._efi_files(esp) if path.lower().endswith("/limine.conf")]
+        found = [path for path in efi_files(self.sys, esp) if path.lower().endswith("/limine.conf")]
         for folder in ("boot/limine", "boot", "limine"):
             path = esp
             for part in folder.split("/"):  # names are not case sensitive for Limine
@@ -1355,32 +1426,19 @@ class Guards:
             raise Refused(f"there is a second menu file, {found[0]}, and Limine may be reading that one",
                           "Keep one of the two. If you are not sure which, ask before you delete anything.")
 
-    def _efi_files(self, esp: str) -> list[str]:
-        found = []
-        for name in self.sys.names(esp):
-            if name.lower() == "efi":
-                base = self.sys.at(f"{esp}/{name}")
-                for folder, folders, files in os.walk(base):
-                    inside = os.path.relpath(folder, base)
-                    if inside.count("/") >= 3:
-                        folders.clear()
-                    found += [os.path.normpath(f"{esp}/{name}/{inside}/{file}") for file in files]
-        return sorted(found)
-
     def enrolled(self, esp: str) -> None:
         """Limine can carry a checksum of limine.conf inside itself. Then it refuses to start with a changed file."""
+        inside = enrolled_checksums(self.sys, esp)
+        now = hashlib.blake2b(self.sys.read(f"{esp}/limine.conf") or b"").hexdigest()
+        for path in (path for path, checksum in inside.items() if checksum != now):  # the next start would stop there
+            message, way_out = wrongly_enrolled(path)
+            raise Refused(message.rstrip("."), f"Do not restart yet. {way_out}   Then try again.", safe=False)
         if limine_setting(self.sys, "ENABLE_ENROLL_LIMINE_CONFIG", central=True).lower().startswith("yes"):
             raise Refused("your boot menu is protected against changes (ENABLE_ENROLL_LIMINE_CONFIG in /etc/default/limine)",
                           "Onigiri leaves protected menus alone.")
-        mark = b"++CONFIG_B2SUM_SIGNATURE++"
-        for path in self._efi_files(esp):
-            if not path.lower().endswith(".efi") or not self.sys.at(path).stat().st_size:
-                continue
-            with open(self.sys.at(path), "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as content:
-                start = content.find(mark)
-                if start >= 0 and content[start + len(mark):start + len(mark) + 128].strip(b"0\0"):
-                    raise Refused("a checksum of limine.conf is built into Limine, so it would not start with a changed one",
-                                  "Onigiri leaves protected menus alone.")
+        if inside:
+            raise Refused("a checksum of limine.conf is built into Limine, so it would not start with a changed one",
+                          "Onigiri leaves protected menus alone.")
 
     def measured(self, conf: Conf) -> None:
         """With measured boot, the TPM notices every change of limine.conf and may keep the disk key to itself."""
@@ -1546,13 +1604,13 @@ class MenuChange:
         if self.report.failed and self.careful:
             raise Refused(f"a boot file is damaged already. {self.report.failed[0]}",
                           "Nothing was changed. Do not restart yet, run 'sudo limine-mkinitcpio' to build the boot images again, "
-                          "then try again.")
+                          "then try again.", safe=False)
 
     def _plan(self, before: bytes) -> None:
         self.before = before
         now = Conf.parse(before)
         if not read_entries(now.entries):
-            raise Refused(f"{self.path} has no boot entries, so it is left alone", self.guards._lost(self.esp))
+            raise Refused(f"{self.path} has no boot entries, so it is left alone", *self.guards._lost(self.esp))
         self.guards.measured(now)
         original = self.original()
         self.lost_original = self.goal.lines is None and now.ours and original is None
@@ -1615,6 +1673,8 @@ class MenuChange:
                 self.sys.make_folder(f"{STATE}/original", 0o700)
                 self.sys.put(f"{STATE}/original/limine-header.conf", b"".join(self.now.header), 0o600)
                 self.sys.put(self.saved, self.before, None)
+            elif self.themed and (original := self.original()):  # the old look, with the entries of today
+                self.sys.put(self.saved, Conf(original.header, self.now.entries).data, None)
             for name, data in self.goal.files.items():
                 if self.memory.content(f"{self.esp}/{name}") != data:
                     self.sys.put(f"{self.esp}/{name}", data, None)
@@ -1670,7 +1730,8 @@ class MenuChange:
         if not self.needed:
             return "The boot menu looks like this already." if self.themed else "The boot menu does not have a look from Onigiri."
         if self.themed:
-            return "The boot menu has its new look, and all boot files check out."
+            return ("The boot menu has its new look. Some of its entries lead to another partition, which was not checked."
+                    if self.report.elsewhere else "The boot menu has its new look, and all boot files check out.")
         return ("The look of Onigiri is gone. There was no copy of the old one, so the menu is plain now." if self.lost_original
                 else "The previous look of the boot menu is back.")
 
@@ -1709,11 +1770,17 @@ class SplashChange:
         self.needed = False
         self.fallback: list[str] = []
         self.begun = False  # from here on there is something to put back
+        self.spared = False
         self.trouble = ""  # why it could not be put back
         self.used: set[str] = set()
         self.trial: dict[str, set[str]] = {}
         self.copied: dict[str, list[str]] = {}
         self.state = read_state(system)
+
+    @property
+    def spare(self) -> str:
+        """limine.conf as it was, on the boot partition while Limine's tool rewrites the real one. For step 5 of RECOVERY.md."""
+        return f"{self.esp}/limine.conf.onigiri-copy"
 
     # ---- before
     def prepare(self) -> None:
@@ -1722,6 +1789,9 @@ class SplashChange:
         self.guards.battery()
         self.supported()
         self.esp = self.guards.esp()
+        if self.installing:
+            self.guards.second_config(self.esp)  # it would keep the checksum of the old boot image
+            self.guards.enrolled(self.esp)
         self.files = BootFiles(self.sys, self.esp)
         self.conf = self.sys.read(f"{self.esp}/limine.conf") or b""
         Conf.parse(self.conf)  # is it text at all?
@@ -1729,11 +1799,11 @@ class SplashChange:
         self.report = self.files.report(self.conf)
         self.entries = without_hashes(read_entries(self.conf))
         if not self.entries:
-            raise Refused(f"{self.esp}/limine.conf has no boot entries", self.guards._lost(self.esp))
+            raise Refused(f"{self.esp}/limine.conf has no boot entries", *self.guards._lost(self.esp))
         if self.report.failed and self.installing:
             raise Refused(f"a boot file is damaged already. {self.report.failed[0]}",
                           "Do not restart yet. If a change of the splash was cut off, 'onigiri boot undo' repairs it. Otherwise "
-                          "run: sudo limine-mkinitcpio")
+                          "run: sudo limine-mkinitcpio", safe=False)
         self.kernels = find_kernels(self.sys, self.esp, self.entries, self.report)
         self.target = self._target()
         self._choose()
@@ -1787,8 +1857,9 @@ class SplashChange:
         if not self.kernels:
             raise Refused("pacman lists no installed kernel")
         if not self.installing:
-            damaged = [k for k in self.kernels if not k.healthy]
-            self.todo = damaged + [k for k in self.kernels if k.healthy and k.themed is not False]
+            # A kernel without an entry here may well start from another partition. Its files cannot be judged, nor put back
+            damaged = [k for k in self.kernels if not k.healthy and (k.in_menu or not self.report.elsewhere)]
+            self.todo = damaged + [k for k in self.kernels if k not in damaged and k.themed]
             known = {k.name for k in self.kernels}
             left = [name for name in themed_images(self.sys, self.esp, self.entries) if name not in known]
             if left:
@@ -1806,9 +1877,8 @@ class SplashChange:
         chosen = [running]
         theme = digest(self.goal.files if self.goal.files is not None else read_tree(self.sys, THEME) or {})
         if self.goal.all_kernels:  # comes last, after this very start has shown the splash
-            built = self.state.get("images", {}).get(running.name, {}) if self.state.get("theme") == theme else {}
-            booted = re.search(r"^btime ([0-9]+)$", self.sys.text("/proc/stat"), re.M)
-            if not running.themed or not booted or built.get("time", float("inf")) >= int(booted[1]):
+            seen = self.state.get("theme") == theme and restarted_since(self.sys, self.state, running.name)
+            if not running.themed or not seen:
                 raise Refused("the other kernels come last",
                               "Install the splash, restart, and look at it once. If all is well, do this again.")
             chosen = self.kernels
@@ -1818,7 +1888,7 @@ class SplashChange:
                               f"Expected: {kernel.folder}/initramfs")
         done = self.state.get("images", {}) if self.state.get("theme") == theme and not self._settings_differ() else {}
         checksum = lambda k: self.files.look_into(f"{k.folder}/initramfs")[0]  # noqa: E731
-        self.todo = [k for k in chosen if done.get(k.name, {}).get("checksum") != checksum(k)]
+        self.todo = [k for k in chosen if "boot" not in done.get(k.name, {}) or done[k.name]["checksum"] != checksum(k)]
 
     def _settings_differ(self) -> bool:
         themed = _theme_in(self.sys.text(PLYMOUTH_CONF)) == "onigiri"
@@ -1830,7 +1900,8 @@ class SplashChange:
 
     @staticmethod
     def _limits() -> dict[str, bytes]:
-        return {path: (LIMIT_START if unit in LIMIT_UNITS[:4] else LIMIT_END).encode() for unit, path in LIMITS.items()}
+        return {path: (LIMIT_LOAD if unit == "start" else LIMIT_START if unit in LIMIT_UNITS[:5] else LIMIT_END).encode()
+                for unit, path in LIMITS.items()}
 
     def _room(self) -> None:
         sizes = [sum(self.sys.at(f"{k.folder}/{n}").stat().st_size for n in self.sys.names(k.folder)) for k in self.todo] or [0]
@@ -1898,7 +1969,10 @@ class SplashChange:
         self.guards.updating()
         self._workplace()
         self.used = self.used or drivers_in_use(self.sys)
-        self.conf = self.sys.read(f"{self.esp}/limine.conf") or b""  # the menu may have got its new look a moment ago
+        with self.sys.lock(BOOT_LOCK, 60, "another boot tool is busy"):  # they delete limine.conf just before the new one comes
+            self.conf = self.sys.read(f"{self.esp}/limine.conf") or b""  # the menu may have got its new look a moment ago
+        if without_hashes(read_entries(self.conf)) != self.entries:
+            raise Refused("another program has just changed the boot entries", "Wait a minute and try again.")
         self.conf_old = self.sys.read(f"{self.esp}/limine.conf.old")  # Limine's tools keep their own copy there
         self.memory = Memory(self.sys)
         self.memory.tree(THEME)
@@ -1909,6 +1983,9 @@ class SplashChange:
             old = boot_image_content(self.sys, f"{kernel.folder}/initramfs") if kernel.healthy else None
             self.old_content[kernel.name] = old or set()
         self.begun = True
+        if self.todo and not (self.report.failed and self.sys.is_file(self.spare)):  # after a power cut the older one is better
+            self.spared = True
+            self.sys.put(self.spare, self.conf, None)
         self.talk.progress("Changing the splash")
         if self.installing:
             self._install_theme()
@@ -1984,7 +2061,7 @@ class SplashChange:
             raise Refused(f"building the boot image of {kernel.name} failed: {built.tail()}")
         self._check(kernel)
         images = self.state.setdefault("images", {})
-        images[kernel.name] = {"time": int(time.time()), "checksum": self.files.look_into(f"{kernel.folder}/initramfs")[0]}
+        images[kernel.name] = {"boot": boot_id(self.sys), "checksum": self.files.look_into(f"{kernel.folder}/initramfs")[0]}
         if self.installing:
             self.sys.put(f"{STATE}/state.json", json.dumps(self.state, indent=1).encode(), 0o600)
 
@@ -2001,7 +2078,8 @@ class SplashChange:
         if not self.installing:  # the tool may refresh the kernel options from /etc/default/limine
             before, after = ([e for e in entries if "cmdline" not in e.key] for entries in (before, after))
             if not set(before) <= set(after):
-                raise Refused("a boot entry got lost")
+                raise Refused("a boot entry got lost", "If you changed /etc/default/limine since the last update, run "
+                              f"'sudo limine-mkinitcpio {kernel.name}' and try again.")
         elif before != after:
             raise Refused("the boot entries changed in an unexpected way",
                           "If you changed the kernel options since the last update, run "
@@ -2022,8 +2100,9 @@ class SplashChange:
                        "etc/plymouth/plymouthd.conf"} | self._fonts()
             needed |= {f for f in trial if re.fullmatch(r"usr/lib/plymouth/(text|details|label[\w-]*)\.so", f)}
             needed |= {f"{THEME[1:]}/{name}" for name in self.sys.names(THEME)}
-            if "usr/lib/systemd/system/plymouth-switch-root.service" in trial:  # not there in images that start without systemd
-                needed.add(LIMITS["switch-root"][1:])
+            for unit in ("start", "switch-root"):
+                if f"usr/lib/systemd/system/plymouth-{unit}.service" in trial:  # not there in images that start without systemd
+                    needed.add(LIMITS[unit][1:])
             have = {plain_name(f) for f in content}
             needed |= {f for f in trial if re.match(r"init$|usr/bin/|usr/lib/(systemd|udev|modules)/|etc/", f)
                        and not f.endswith(".service.d/onigiri.conf") and plain_name(f) not in have}
@@ -2060,8 +2139,11 @@ class SplashChange:
                             "restart.")
             return False
         self._images_back()
-        safe = not self.memory.changed() and self._images_are_back()
+        safe = not self.memory.changed() and self._images_are_back() and not self.trouble
         if safe:
+            with contextlib.suppress(OSError):
+                if self.spared:  # an older one from before a power cut is still needed
+                    self.sys.remove(self.spare)
             self.clean_up()
         return safe
 
@@ -2082,16 +2164,42 @@ class SplashChange:
                 self.sys.remove_if_empty(kernel.folder)
             path = f"{self.esp}/limine.conf"
             now = self.sys.read(path) or b""
-            if not self._only_snapshots_differ(now):
+            old = self._old_menu(now)
+            if not self._starts_more(now, old):  # if an image could not be put back, the new menu file may be the one that fits
                 with contextlib.suppress(OSError):
-                    if now != self.conf:
-                        self.sys.put(path, self.conf, None)  # the images are the old ones again, so the old menu file fits them
-                    if self.conf_old is None:
+                    if now != old:
+                        self.sys.put(path, old, None)
+                    if old == self.conf and self.conf_old is None:
                         self.sys.remove(f"{path}.old")
-                    elif self.sys.read(f"{path}.old") != self.conf_old:
+                    elif old == self.conf and self.sys.read(f"{path}.old") != self.conf_old:
                         self.sys.put(f"{path}.old", self.conf_old, None)
             with contextlib.suppress(OSError):
+                if self.files.not_enrolled(self.sys.read(path) or b""):  # its checksum is built into Limine
+                    if not self.sys.run("limine-enroll-config", timeout=120).ok:  # it also signs Limine for Secure Boot
+                        self.trouble = "Limine could not be protected again. Run 'sudo limine-enroll-config'."
+            with contextlib.suppress(OSError):
                 self.sys.sync(self.esp)
+
+    def _starts_more(self, one: bytes, other: bytes) -> bool:
+        """Everything that the other menu file starts, and something else. Never count failures: a file cut off has few, too."""
+        with contextlib.suppress(OSError):
+            here, there = (set(self.files.report(conf, snapshots=False, enrolled=False).good) for conf in (one, other))
+            return here > there
+        return False
+
+    def _old_menu(self, now: bytes) -> bytes:
+        """limine.conf for the old boot images. What others changed meanwhile stays: snapshots, the image of another kernel."""
+        fitting = now
+        for kernel in self.todo:
+            for name in self.copied[kernel.name]:
+                place = f"boot():{kernel.folder.removeprefix(self.esp.rstrip('/'))}/{name}".encode()
+                line = re.escape(place) + rb"#[0-9a-fA-F]{128}(?![0-9a-fA-F])"
+                if old := re.search(line, self.conf):
+                    fitting = re.sub(line, old[0], fitting)
+        cut_off = self.conf.startswith(fitting)
+        if self._only_snapshots_differ(fitting) and not cut_off:
+            return fitting
+        return fitting if self._starts_more(fitting, self.conf) else self.conf
 
     def _only_snapshots_differ(self, now: bytes) -> bool:
         """limine-snapper-sync may have added or dropped a snapshot meanwhile. That is its business."""
@@ -2108,7 +2216,7 @@ class SplashChange:
             now = self.sys.read(f"{self.esp}/limine.conf") or b""
             same = all(self.files.look_into(f"{k.folder}/{n}") == self.files.look_into(f"{self.work}/{k.name}/{n}")
                        for k in self.todo for n in self.copied[k.name])
-            fits = now == self.conf or self._only_snapshots_differ(now)
+            fits = now == self.conf or self._only_snapshots_differ(now) and not self.conf.startswith(now)
             return same and fits and self.files.report(now).failed == self.report.failed
         return False
 
@@ -2138,7 +2246,8 @@ class SplashChange:
         text = f"The splash is in the boot image of {names}." if names else "The splash is installed."
         if not self.fallback:
             return f"{text} Restart to see it."
-        return f"{text} {', '.join(self.fallback)} keeps the old one for now, as your fallback. Restart to see the new one."
+        return (f"{text} {', '.join(self.fallback)} keeps the old one for now, as your fallback. Restart once before you install "
+                "any updates: they may give the new splash to every kernel.")
 
 
 def _theme_in(conf: str) -> str:
@@ -2183,8 +2292,9 @@ def find_kernels(system: System, esp: str, entries: list[Entry], report: Report)
         if not system.is_file(path):
             continue
         owner = system.run("pacman", "-Qqo", path)
-        name = owner.out.strip()
-        if not owner.ok or not re.fullmatch(r"[a-z0-9@_+][a-z0-9@._+-]*", name):
+        # pacman may put warnings in front of the name, about a repository that was never synchronized for example
+        name = next((n for n in owner.out.split("\n")[::-1] if re.fullmatch(r"[a-z0-9@_+][a-z0-9@._+-]*", n)), "")
+        if not owner.ok or not name:
             continue
         folder = f"{esp}/{machine}/{name}"
         content = boot_image_content(system, f"{folder}/initramfs") if system.is_file(f"{folder}/initramfs") else None
@@ -2232,6 +2342,17 @@ def drivers_in_use(system: System) -> set[str]:
     return used
 
 
+def boot_id(system: System) -> str:
+    """Another one after each start. A time would not do: the clock can be set."""
+    return system.text("/proc/sys/kernel/random/boot_id").strip()
+
+
+def restarted_since(system: System, state: dict[str, Any], kernel: str) -> bool:
+    """Has the computer been started since Onigiri built the boot image of this kernel?"""
+    built = state.get("images", {}).get(kernel, {}).get("boot")
+    return bool(built and boot_id(system)) and built != boot_id(system)
+
+
 def read_state(system: System) -> dict[str, Any]:
     with contextlib.suppress(OSError, ValueError):
         state = json.loads(system.read(f"{STATE}/state.json") or b"{}")
@@ -2247,6 +2368,32 @@ class Helper:
 
     def handle(self, command: str, argument: str = "", raw: bytes = b"") -> dict[str, Any]:
         """Always an answer, never an exception."""
+        reply = self._answer(command, argument, raw)
+        if reply.get("safe_to_restart", True) and command not in (("status", "list", "backup") if reply["ok"] else ("status", "list")):
+            self._look_again(reply)
+        return reply
+
+    def _look_again(self, reply: dict[str, Any]) -> None:
+        """Done, or nothing was changed. But does the computer start? The damage may be older, or out of reach."""
+        guards = Guards(self.sys)
+        with contextlib.suppress(Refused, OSError):
+            guards.snapshot()
+            esp = guards.esp()
+            files, conf = BootFiles(self.sys, esp), self.sys.read(f"{esp}/limine.conf") or b""
+            report = files.report(conf, snapshots=False)
+            if not report.failed:
+                return
+            kernels = f"{esp.rstrip('/')}/{machine_id(self.sys)}/"
+            if report.good and not files.not_enrolled(conf) and not any(path.startswith(kernels) for path in report.damaged):
+                why = f"An entry of the boot menu does not work: {report.failed[0]}."  # none of this system's kernels
+            else:
+                why = f"Do not restart yet, a boot file is damaged. {report.failed[0]}"
+                reply["safe_to_restart"] = False
+                reply["hint"] = f"{reply.get('hint', '')} {why}".strip()
+            if reply["ok"]:
+                reply["warnings"] = [*reply.get("warnings", ()), why]
+
+    def _answer(self, command: str, argument: str, raw: bytes) -> dict[str, Any]:
         try:
             request = {} if command in ("status", "list") else parse_request(raw)
             with contextlib.ExitStack() as stack:
@@ -2282,13 +2429,19 @@ class Helper:
             raise Refused("the request says nothing about the menu or the splash")
         return changes
 
-    def _transact(self, changes: list[MenuChange | SplashChange], title: str) -> dict[str, Any]:
-        """All of it or nothing."""
-        backup = ""
+    def _transact(self, changes: list[MenuChange | SplashChange], title: str, optional: MenuChange | None = None) -> dict[str, Any]:
+        """All of it or nothing. Only the optional one may be out of reach, and only if there is something else to do."""
+        backup, notes = "", []
         try:
-            for change in changes:
+            for change in list(changes):
                 self.sys.checkpoint()
-                change.prepare()
+                try:
+                    change.prepare()
+                except Refused as error:
+                    if change is not optional or not any(other.needed for other in changes if other is not change):
+                        raise
+                    changes.remove(change)
+                    notes.append(f"The menu was left alone: {error.message}.")
             if any(change.needed for change in changes):
                 backup = self._save("auto", title)
                 self._perform(changes)
@@ -2302,12 +2455,24 @@ class Helper:
                 change.finish()
             except OSError as error:  # the change itself is complete and checked
                 warnings.append(f"Some old files could not be deleted: {error}")
+        with contextlib.suppress(OSError, Refused):
+            self._sweep_partition()
         splash = next((change for change in changes if isinstance(change, SplashChange)), None)
         done = [change for change in changes if change.needed]
         return {"changed": [change.part for change in done],
-                "message": " ".join(change.summary() for change in done or changes), "warnings": warnings, "backup": backup,
+                "message": " ".join([*(change.summary() for change in done or changes), *notes]), "warnings": warnings,
+                "backup": backup,
                 "rebuilt": [k.name for k in splash.todo] if splash else [],
                 "fallback": splash.fallback if splash else []}
+
+    def _sweep_partition(self) -> None:
+        """What a power cut left there, also if only one part was changed now or the other one is out of reach."""
+        esp = Guards(self.sys).esp()
+        for name in self.sys.names(esp):
+            if re.fullmatch(r"(limine\.conf|onigiri-menu\.).*\.onigiri-new", name):
+                self.sys.remove(f"{esp}/{name}")
+        if not BootFiles(self.sys, esp).report(self.sys.read(f"{esp}/limine.conf") or b"", snapshots=False).failed:
+            self.sys.remove(f"{esp}/limine.conf.onigiri-copy")
 
     def _perform(self, changes: list[MenuChange | SplashChange]) -> None:
         begun: list[MenuChange | SplashChange] = []
@@ -2398,9 +2563,10 @@ class Helper:
                     raise
                 if parts == ["splash"] or splash._settings_differ():
                     notes.append(f"The splash was left alone: {error.message}.")
-        if "menu" in parts:
-            changes.append(MenuChange(self.sys, MenuGoal(None), self.talk, careful=False))
-        reply = self._transact(changes, "before undo")
+        menu = MenuChange(self.sys, MenuGoal(None), self.talk, careful=False) if "menu" in parts else None
+        if menu:
+            changes.append(menu)
+        reply = self._transact(changes, "before undo", optional=menu)
         reply["message"] = " ".join([*([reply["message"]] if changes else []), *notes])
         with contextlib.suppress(OSError):
             self._sweep()
@@ -2471,10 +2637,8 @@ class Helper:
         if any(k.themed for k in kernels) and "splash" not in reply["in_place"]:
             reply["in_place"].append("splash")
         running = next((k for k in kernels if k.running), None)
-        booted = re.search(r"^btime ([0-9]+)$", self.sys.text("/proc/stat"), re.M)
-        if running and running.themed and booted and any(k.themed is False for k in kernels):  # time for the other kernels
-            built = read_state(self.sys).get("images", {}).get(running.name, {})
-            reply["splash"]["all_kernels"] = built.get("time", float("inf")) < int(booted[1])
+        if running and running.themed and any(k.themed is False for k in kernels):  # time for the other kernels
+            reply["splash"]["all_kernels"] = restarted_since(self.sys, read_state(self.sys), running.name)
 
     # ---- backups: how things look, never what is started. Kernels may have been updated since
     def _save(self, kind: str, note: str) -> str:
@@ -2614,8 +2778,25 @@ def firm_ground() -> None:
         raise Refused("the helper was started with limits that could stop it half way",
                       "Start it from a normal session.") from None
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # memory may hold what others should not read
+    native_personality()
     os.umask(0o022)
     os.chdir("/")
+
+
+def native_personality() -> None:
+    """A program can be told that this is a 32-bit computer or an old kernel, and pkexec passes that on.
+
+    mkinitcpio would believe it and build a boot image in which no 64-bit program finds its loader.
+    """
+    try:
+        call = ctypes.CDLL(None, use_errno=True).personality
+        call.argtypes, call.restype = [ctypes.c_ulong], ctypes.c_int
+        call(0)
+        now = call(0)  # tells what it was. 0xFFFFFFFF would only ask, but is forbidden where personalities are locked
+    except (OSError, AttributeError):
+        now = -1
+    if now != 0:
+        raise Refused("the helper was started as if this were another kind of computer", "Start it from a normal session.")
 
 
 def watch_signals(system: System) -> None:

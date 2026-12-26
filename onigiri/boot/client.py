@@ -149,7 +149,7 @@ class Boot:
 
     def backup(self, note: str = "") -> dict[str, Any]:
         answer = self._call("backup", request={"version": 1, "note": _plain(note, 200)})
-        return {**answer, "id": _plain(answer.get("backup"))}
+        return {**answer, "id": _plain(answer.get("id") or answer.get("backup"))}
 
     def backups(self) -> list[dict[str, Any]]:
         found = self._call("list").get("backups")

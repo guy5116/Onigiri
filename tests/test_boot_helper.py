@@ -31,6 +31,7 @@ MAIN, LTS = "linux-cachyos", "linux-cachyos-lts"
 VERSIONS = {MAIN: "7.1.2-3-cachyos", LTS: "6.18.9-1-cachyos-lts"}
 FOLDER = f"/boot/{MACHINE}"
 ZERO = b"0" * 128
+LIMINE = "/boot/EFI/limine/limine_x64.efi"
 
 INK_LOOK = """\
 # >>> ink theme >>>
@@ -128,11 +129,12 @@ class Machine(h.System):
         theme = h._theme_in(self.text(h.PLYMOUTH_CONF))
         names = ["init", "usr/bin/plymouthd", "usr/bin/plymouth", "usr/bin/sh", "usr/bin/mount", "usr/lib/systemd/systemd",
                  "usr/lib/plymouth/script.so", "usr/lib/plymouth/label-freetype.so", "usr/lib/plymouth/details.so",
-                 "usr/lib/plymouth/renderers/drm.so", "usr/share/fonts/Plymouth.ttf", "usr/share/fonts/Plymouth-monospace.ttf", "etc/plymouth/plymouthd.conf",
+                 "usr/lib/plymouth/renderers/drm.so", "usr/share/fonts/Plymouth.ttf", "usr/share/fonts/Plymouth-monospace.ttf",
+                 "etc/plymouth/plymouthd.conf", "usr/lib/systemd/system/plymouth-start.service",
                  "usr/lib/systemd/system/plymouth-switch-root.service", f"usr/lib/modules/{version}/kernel/nvme.ko.zst",
                  f"usr/lib/modules/{version}/kernel/dm-mod.ko.zst"]
         names += [f"{h.THEMES[1:]}/{theme}/{name}" for name in self.names(f"{h.THEMES}/{theme}")]
-        names += [path[1:] for path in h.LIMITS.values() if "switch-root" in path and self.is_file(path)]
+        names += [path[1:] for path in h.LIMITS.values() if re.search("plymouth-(start|switch-root)[.]", path) and self.is_file(path)]
         packed = "\n".join(names)
         return f"IMAGE\nbuild {self.builds} {random.random()}\n{packed}\nEND".encode()
 
@@ -153,7 +155,16 @@ class Machine(h.System):
             self.at("/boot/limine.conf.old").write_bytes(old)
             path = f"boot():/{MACHINE}/{name}/initramfs#"
             conf.write_bytes(re.sub(re.escape(path).encode() + b"[0-9a-f]{128}", path.encode() + b2(data), old))
+            self.tool_limine_enroll_config()  # its last hook
             self.effect("tool: done")
+
+    def tool_limine_enroll_config(self):
+        """Builds the checksum of limine.conf into Limine, if that is turned on. Otherwise it takes it out."""
+        turned_on = "\nENABLE_ENROLL_LIMINE_CONFIG=yes" in self.text("/etc/default/limine")
+        file, mark = self.at(LIMINE), b"++CONFIG_B2SUM_SIGNATURE++"
+        before, _, after = file.read_bytes().partition(mark)
+        checksum = b2(self.at("/boot/limine.conf").read_bytes()) if turned_on else ZERO
+        file.write_bytes(before + mark + checksum + after[128:])
 
     # ---- judging
     def everything(self):
@@ -174,6 +185,9 @@ class Machine(h.System):
     def starts(self, name):
         """Would Limine start this kernel? Files are there, whole, and match their checksums."""
         conf = self.at("/boot/limine.conf")
+        built_in = self.at(LIMINE).read_bytes().partition(b"++CONFIG_B2SUM_SIGNATURE++")[2][:128]
+        if built_in != ZERO and not (conf.is_file() and built_in == b2(conf.read_bytes())):
+            return False
         entries = h.read_entries(conf.read_bytes()) if conf.is_file() else []
         mine = [e for e in entries if not e.snapshot and f"/{name}/" in e.value and e.key.endswith("path")]
         good = []
@@ -232,7 +246,8 @@ MOUNTS = """\
 
 def build_machine(root):
     machine = Machine(root)
-    for name in ("limine", "limine-mkinitcpio", "mkinitcpio", "lsinitcpio", "pacman", "plymouthd", "plymouth-set-default-theme"):
+    for name in ("limine", "limine-mkinitcpio", "limine-enroll-config", "mkinitcpio", "lsinitcpio", "pacman", "plymouthd",
+                 "plymouth-set-default-theme"):
         write(root, f"/usr/bin/{name}", "", 0o755)
     write(root, "/usr/lib/plymouth/script.so", "")
     for path, text in {**THEME_FILES, h.PLYMOUTH_CONF: PLYMOUTHD, "/etc/machine-id": MACHINE + "\n",
@@ -240,7 +255,7 @@ def build_machine(root):
                        "/etc/default/limine": 'ESP_PATH="/boot"\nKERNEL_CMDLINE[default]+="quiet splash"\n',
                        "/etc/systemd/system/plymouth-reboot.service.d/ink.conf": "[Service]\nTimeoutStartSec=5\n",
                        "/proc/self/mountinfo": MOUNTS, "/proc/cmdline": "quiet splash rw\n",
-                       "/proc/sys/kernel/osrelease": VERSIONS[MAIN] + "\n", "/proc/stat": "cpu 1 2\nbtime 1000\n",
+                       "/proc/sys/kernel/osrelease": VERSIONS[MAIN] + "\n", "/proc/sys/kernel/random/boot_id": "11111111-aaaa\n",
                        "/proc/modules": "nvme 1 3 - Live 0x0\ndm_mod 1 0 - Live 0x0\nusb_storage 1 0 - Live 0x0\n"}.items():
         write(root, path, text)
     for folder in ("tmp", "var/tmp", "var/lib/pacman", "run/lock", "sys/class/power_supply", "boot/EFI/BOOT"):
@@ -453,7 +468,7 @@ def test_the_other_kernels_come_after_a_good_start(machine):
     good(machine, "install", BOTH)
     assert "come last" in ask(machine, "install", everywhere)["error"], "nobody has seen this splash yet"
     assert not good(machine, "status")["splash"]["all_kernels"]
-    write(machine.root, "/proc/stat", "btime 99999999999\n")  # restarted
+    write(machine.root, "/proc/sys/kernel/random/boot_id", "22222222-bbbb\n")  # restarted
     assert good(machine, "status")["splash"]["all_kernels"]
     assert good(machine, "install", everywhere)["rebuilt"] == [LTS]
     assert machine.splash_in(LTS) == "onigiri" and machine.starts(LTS) and machine.starts(MAIN)
@@ -463,8 +478,15 @@ def test_the_other_kernels_come_after_a_good_start(machine):
 
 def test_a_new_splash_has_to_prove_itself_again(machine):
     good(machine, "install", BOTH)
-    write(machine.root, "/proc/stat", "btime 99999999999\n")
+    write(machine.root, "/proc/sys/kernel/random/boot_id", "22222222-bbbb\n")
     assert "come last" in ask(machine, "install", {"splash": splash(title="another"), "all_kernels": True})["error"]
+
+
+def test_a_changed_clock_is_not_a_restart(machine, monkeypatch):
+    good(machine, "install", BOTH)
+    monkeypatch.setattr(h.time, "time", lambda: 9e9)
+    assert not good(machine, "status")["splash"]["all_kernels"]
+    assert "come last" in ask(machine, "install", {"version": 1, "all_kernels": True})["error"]
 
 
 def test_the_fallback_is_never_overwritten_while_it_is_needed(machine):
@@ -585,7 +607,7 @@ def judge(machine, before, reply, step):
         assert machine.starts(MAIN) and machine.starts(LTS), step
         assert machine.splash_in(MAIN) == "onigiri" and "rice ball" in conf_of(machine), step
     else:
-        assert reply["safe_to_restart"], (step, reply)
+        assert reply["safe_to_restart"] or "damaged already" in reply["error"], (step, reply)
         after = machine.everything()
         assert {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)} == set(), (step, reply)
 
@@ -915,6 +937,365 @@ def test_a_disk_that_loses_what_was_written_is_noticed(machine, name, damage):
     assert machine.everything() == before
 
 
+ENROLLING = ("/etc/default/limine", 'ESP_PATH="/boot"\nENABLE_ENROLL_LIMINE_CONFIG=yes\n')
+
+
+def test_a_checksum_built_into_limine_fits_after_everything_that_may_fail_during_undo(factory):
+    """Enrolling was turned on after the install. If undo stops half way, Limine has to accept the menu file all the same."""
+    themed = rehearse(factory, {"splash": splash()})
+    write(themed.root, *ENROLLING)
+    themed.tool_limine_enroll_config()
+    assert themed.starts(MAIN)
+    done = rehearse(factory, {"parts": ["splash"]}, themed, "undo")
+    assert done.starts(MAIN) and done.splash_in(MAIN) == "ink"
+    for step, what in enumerate(done.effects):
+        machine = factory(themed)
+        machine.on_effect = lambda number, what: setattr(machine, "stopped", "SIGINT") if number == step else None
+        reply = ask(machine, "undo", {"parts": ["splash"]})
+        assert reply["ok"] or reply["safe_to_restart"], (what, reply)
+        assert machine.starts(MAIN) and machine.starts(LTS), what
+
+
+def test_a_wrong_checksum_inside_limine_is_never_called_safe(machine):
+    good(machine, "install", {"splash": splash()})
+    write(machine.root, *ENROLLING)
+    machine.tool_limine_enroll_config()
+
+    def broken(number, argv):
+        if argv[0] == "limine-enroll-config":
+            return h.Done(1, "no")
+        if argv[0] == "limine-mkinitcpio":
+            return broken_after(machine, argv)
+
+    machine.on_run = broken
+    reply = ask(machine, "undo")
+    assert not reply["ok"] and not machine.starts(MAIN) and reply["safe_to_restart"] is False
+    assert "checksum of another limine.conf" in good(machine, "status")["damaged"][0]
+
+
+@pytest.mark.parametrize("reason", ["second config", "enrolling on", "measured"])
+def test_the_splash_can_be_undone_although_the_menu_is_out_of_reach(machine, reason):
+    good(machine, "install", {"splash": splash()})
+    REASONS[reason][0](machine)
+    machine.tool_limine_enroll_config()
+    conf = conf_of(machine).split("\n/")[0]
+    reply = good(machine, "undo")
+    assert reply["changed"] == ["splash"] and "menu was left alone" in reply["message"]
+    assert machine.splash_in(MAIN) == "ink" and machine.starts(MAIN) and conf_of(machine).split("\n/")[0] == conf
+    assert not ask(machine, "undo")["ok"], "now there is nothing else to do, so the reason counts"
+
+
+def elsewhere(machine):
+    """/boot is a partition of its own, and the menu lies on another one: Limine's tools then write uuid(...) paths."""
+    write(machine.root, "/boot/limine.conf", conf_of(machine).replace(f"boot():/{MACHINE}/linux", "uuid(aaaa-bbbb):/linux"))
+    for name in VERSIONS:
+        shutil.rmtree(machine.at(f"{FOLDER}/{name}"))
+
+
+def test_kernels_on_another_partition_are_not_built_again(machine):
+    elsewhere(machine)
+    before = machine.everything()
+    reply = good(machine, "install", {"menu": menu()})
+    assert "not checked" in reply["message"] and "check out" not in reply["message"]
+    builds = machine.builds
+    good(machine, "undo")
+    assert machine.builds == builds and not [argv for argv in machine.commands if argv[0] == "limine-mkinitcpio"]
+    assert machine.everything() == before
+
+
+def test_the_new_menu_file_stays_if_the_old_image_cannot_come_back(machine):
+    """The partition is full by then. The new image is fine, and only the new menu file has its checksum."""
+    good(machine, "install", BOTH)
+
+    def full(number, what):
+        if what.startswith("write") and "/initramfs" in what:
+            raise Boom("No space left on device")
+
+    machine.on_effect = full
+    machine.on_run = lambda number, argv: broken_after(machine, argv) if argv[0] == "limine-mkinitcpio" else None
+    reply = ask(machine, "undo")
+    assert not reply["ok"] and reply["safe_to_restart"] is False
+    assert machine.starts(MAIN) and machine.starts(LTS)
+    machine.on_effect = machine.on_run = lambda number, what: None
+    good(machine, "undo")
+    assert machine.splash_in(MAIN) == "ink" and "tea house" in conf_of(machine) and machine.starts(MAIN)
+
+
+def test_a_new_snapshot_entry_survives_the_way_back_after_a_build(factory):
+    machine = factory()
+    extra = (f"\n    ///2026-12-26 12:00:00\n      ////linux-cachyos\n      protocol: linux\n"
+             f"      path: boot():/{MACHINE}/limine_history/v\n")
+
+    def snapshot(number, argv):
+        if argv[0] == "limine-mkinitcpio":
+            machine.tool(argv)
+            write(machine.root, "/boot/limine.conf", conf_of(machine) + extra)
+            return h.Done(1, "no")
+
+    before = conf_of(machine)
+    machine.on_run = snapshot
+    reply = ask(machine, "install", {"splash": splash()})
+    assert not reply["ok"] and reply["safe_to_restart"]
+    assert conf_of(machine) == before + extra and machine.starts(MAIN) and machine.splash_in(MAIN) == "ink"
+
+
+def stop_after_the_build(machine, also):
+    def on_effect(number, what):
+        if what == "tool: done" and not machine.stopped:
+            machine.stopped = "SIGINT"
+            also()
+
+    machine.on_effect = on_effect
+
+
+def test_another_kernel_built_after_ours_still_starts(machine):
+    """An update finishes while our new image is checked. Its new checksum has to survive the way back."""
+    stop_after_the_build(machine, lambda: None)
+    real, updated = machine.tool_lsinitcpio, []
+
+    def listing(flag, path):
+        if machine.stopped and not updated:
+            updated.append(True)
+            machine.on_effect = lambda number, what: None
+            machine.tool_limine_mkinitcpio(LTS)
+        return real(flag, path)
+
+    machine.tool_lsinitcpio = listing
+    assert not ask(machine, "install", {"splash": splash()})["ok"]
+    assert updated and machine.starts(MAIN) and machine.starts(LTS) and machine.splash_in(MAIN) == "ink"
+
+
+def test_an_empty_menu_file_is_never_left_behind(machine):
+    """Both images are damaged, and the tool that should repair them dies after it has emptied limine.conf."""
+    good(machine, "install", BOTH)
+    for name in (MAIN, LTS):
+        write(machine.root, f"{FOLDER}/{name}/initramfs", b"half")
+
+    def dies(number, argv):
+        if argv[0] == "limine-mkinitcpio":
+            write(machine.root, "/boot/limine.conf", "")
+            return h.Done(1, "died")
+
+    machine.on_run = dies
+    before = conf_of(machine)
+    reply = ask(machine, "undo")
+    assert not reply["ok"] and conf_of(machine) == before
+
+
+def test_the_menu_file_is_not_read_while_a_tool_replaces_it(machine):
+    """They delete the old one just before the new one comes, and hold the lock meanwhile."""
+    real = machine.read
+
+    def read(path, limit=h.MAX_CONF):
+        if path == "/boot/limine.conf" and sys._getframe(1).f_code.co_name == "apply" and not machine.locked(h.BOOT_LOCK):
+            return None
+        return real(path, limit)
+
+    machine.read = read
+    good(machine, "install", {"splash": splash()})
+    assert machine.starts(MAIN) and machine.starts(LTS)
+
+
+def test_a_dropped_fallback_entry_comes_with_a_way_out(machine):
+    """MKINITCPIO_FALLBACK was turned off since: Limine's tool takes that entry out, as it should."""
+    good(machine, "install", {"splash": splash()})
+    write(machine.root, f"{FOLDER}/{MAIN}/initramfs-fallback", machine.at(f"{FOLDER}/{MAIN}/initramfs").read_bytes())
+    checksum = b2(machine.at(f"{FOLDER}/{MAIN}/initramfs-fallback").read_bytes()).decode()
+    entry = (f"  //fallback\n  protocol: linux\n  module_path: boot():/{MACHINE}/{MAIN}/initramfs-fallback#{checksum}\n"
+             f"  path: boot():/{MACHINE}/{MAIN}/vmlinuz\n\n")
+    first, rest = conf_of(machine).split(f"  //{LTS}\n", 1)
+    write(machine.root, "/boot/limine.conf", f"{first}{entry}  //{LTS}\n{rest}")
+
+    def drops(number, argv):
+        if argv[0] == "limine-mkinitcpio":
+            write(machine.root, "/boot/limine.conf", conf_of(machine).replace(entry, ""))
+
+    machine.on_run = drops
+    reply = ask(machine, "undo")
+    assert "got lost" in reply["error"] and "sudo limine-mkinitcpio" in reply["hint"] and reply["safe_to_restart"]
+    machine.on_run = lambda number, argv: None
+    assert entry in conf_of(machine) and good(machine, "status")["damaged"] == [], "everything is back and fits"
+
+
+def test_every_step_of_the_splash_has_a_limit(machine):
+    good(machine, "install", {"splash": splash()})
+    for unit in h.LIMIT_UNITS:
+        assert "TimeoutStartSec=" in machine.at(f"/etc/systemd/system/plymouth-{unit}.service.d/onigiri.conf").read_text(), unit
+    limit = machine.at("/etc/systemd/system/plymouth-start.service.d/onigiri.conf").read_text()
+    assert "SendSIGKILL=yes" in limit and "rm -f /run/plymouth/pid" in limit, "or systemd asks a dead program for the password"
+
+
+def test_the_copy_of_the_menu_file_has_the_entries_of_today(machine):
+    good(machine, "install", BOTH)
+    write(machine.root, "/boot/limine.conf", conf_of(machine).replace("rw rootflags", "ro rootflags"))
+    good(machine, "install", {"menu": menu(interface_branding="again")})
+    copy = machine.at("/boot/limine.conf.onigiri-before").read_text()
+    assert "tea house" in copy and "again" not in copy and copy.count("ro rootflags") == 2
+
+
+def test_the_menu_file_is_copied_before_it_is_rewritten(machine):
+    """The build may lose limine.conf in a power cut. Then a copy with today's entries lies next to it."""
+    before, seen = conf_of(machine), []
+    copy = machine.at("/boot/limine.conf.onigiri-copy")
+    machine.on_effect = lambda number, what: seen.append(copy.read_text()) if what.startswith("tool:") else None
+    good(machine, "install", {"splash": splash()})
+    assert set(seen) == {before} and not copy.exists()
+
+
+# ---------------------------------------------------------------------------------------------------- a long life
+class Life:
+    """One computer, and whatever comes: updates, snapshots, power cuts, broken tools, other settings. Every step is checked."""
+
+    def __init__(self, factory, seed):
+        self.factory, self.luck, self.number, self.log = factory, random.Random(seed), 0, []
+        self.m = factory()
+        self.known, self.own, self.other, self.looks = set(self.m.everything()), INK_LOOK, None, {}
+
+    def alive(self):
+        return {name for name in VERSIONS if self.m.starts(name)}
+
+    def header(self):
+        return h.Conf.parse(conf_of(self.m).encode())
+
+    def edit(self, text):
+        write(self.m.root, "/boot/limine.conf", text)
+        self.m.tool_limine_enroll_config()
+
+    # ---- what happens to a computer
+    def restart(self):
+        name = self.luck.choice(sorted(self.alive()))
+        write(self.m.root, "/proc/sys/kernel/osrelease", VERSIONS[name] + "\n")
+        write(self.m.root, "/proc/sys/kernel/random/boot_id", f"{self.luck.random()}\n")
+
+    def update(self):
+        for name in self.luck.sample(sorted(VERSIONS), self.luck.randrange(1, 3)):
+            self.m.tool_limine_mkinitcpio(name)
+
+    def snapshot(self):
+        first, *others = re.split(r"(?m)^(?=    ///)", conf_of(self.m))
+        self.number += 1
+        new = f"    ///2026-12-26 {self.number}\n      ////x\n      path: boot():/{MACHINE}/limine_history/v{self.number}\n"
+        self.edit(first + "".join(others[1:] if len(others) > 2 else [new, *others]))
+
+    def enroll(self):
+        turned_on = "ENROLL" in self.m.text("/etc/default/limine")
+        write(self.m.root, "/etc/default/limine", 'ESP_PATH="/boot"\n' if turned_on else ENROLLING[1])
+        self.m.tool_limine_enroll_config()
+
+    def second_file(self):
+        file = self.m.at("/boot/EFI/BOOT/limine.conf")
+        file.unlink() if file.exists() else file.write_text("timeout: 1\n")
+
+    def own_look(self):
+        self.number += 1
+        self.own = f"interface_branding: mine {self.number}\n"
+        self.edit(self.header().with_look([self.own.encode()]).data.decode())
+
+    def damage(self):
+        for name in sorted(self.alive())[1:]:  # never the last one
+            write(self.m.root, f"{FOLDER}/{name}/initramfs", self.luck.choice([b"", b"half"]))
+
+    # ---- what goes wrong while the helper works
+    def trouble(self, kind, step, part, pictures):
+        m = self.m
+
+        def effect(number, what):
+            if kind == "power" and number == step:
+                pictures.append((what, self.factory(m)))
+            if kind == "signal" and number == step:
+                m.stopped = "SIGINT"
+            if (kind == "write" and number == step) or (kind == "disk" and number >= step) or (kind == "image" and "/initramfs" in what):
+                raise Boom("No space left on device")
+
+        def run(number, argv):
+            if kind == "enroll" and argv[0] == "limine-enroll-config":
+                return h.Done(1, "no")
+            if argv[0] != "limine-mkinitcpio" or kind not in ("tool", "late", "lies", "cut", "image", "snapshot"):
+                return None
+            if kind not in ("tool", "lies"):
+                m.tool(argv)
+            if kind == "cut":  # limine.conf is only written in part
+                write(m.root, "/boot/limine.conf", conf_of(m)[:int(len(conf_of(m)) * part)])
+            if kind == "snapshot":
+                self.snapshot()
+            return h.Done(0 if kind == "lies" else 1, "no")
+
+        m.on_effect, m.on_run = effect, run
+
+    def helper(self):
+        m, luck = self.m, self.luck
+        self.number += 1
+        command = luck.choice(["install", "install", "install", "undo", "undo", "check", "backup", "restore"])
+        parts = luck.choice([["menu"], ["splash"], ["menu", "splash"]])
+        looks = {"menu": menu(interface_branding=f"look {self.number}"), "splash": splash(title=f"t{self.number % 3}")}
+        request = {part: looks[part] for part in parts} if command in ("install", "check") else {}
+        argument = luck.choice(sorted(self.looks)) if command == "restore" and self.looks else ""
+        if command == "install" and luck.random() < 0.2:
+            request = {"all_kernels": True}
+        if command == "undo":
+            request = {"parts": parts}
+        if command == "restore":  # if it is cut off, either look may be there
+            self.other = self.looks.get(argument)
+        kind, pictures = luck.choice(["", "", "", "power", "power", "write", "disk", "signal", "image", "tool", "late", "lies", "cut",
+                                      "snapshot", "enroll"]), []
+        before, alive, now, rest = m.everything(), self.alive(), self.header(), self.header().rest
+        self.trouble(kind, int(luck.expovariate(1 / 25)), luck.random(), pictures)
+        m.effects.clear()
+        reply = ask(m, command, request, argument)
+        m.on_effect = m.on_run = lambda number, what: None
+        m.stopped = ""
+        self.log.append((command, parts, kind, reply.get("error") or reply.get("message"), reply.get("safe_to_restart")))
+        if pictures:  # the power went out, so nobody has seen the answer
+            (what, self.m), = pictures
+            self.log.append(("power cut", what))
+            assert len(self.alive()) >= len(alive) - what.startswith("tool:")
+            return self.restart() if self.alive() else self.repair()
+        assert self.alive() or not alive, "nothing starts any more"
+        if reply.get("safe_to_restart", command != "backup"):
+            assert len(self.alive()) == 2, "that is not safe"
+            assert self.header().rest == rest
+            if not reply["ok"] and kind not in ("write", "disk", "snapshot"):
+                after = m.everything()
+                assert not {k for k in after.keys() | before.keys() if after.get(k) != before.get(k)
+                            and (k in after or not re.search("onigiri-(new|copy|boot)|onigiri.new|/changing", k))}
+        if name := reply.get("backup") or reply.get("id"):
+            self.looks[name] = None if now.ours else b"".join(now.look).decode()
+        if reply["ok"] and command == "restore" and "menu" in reply["changed"]:
+            self.own = self.looks[argument] or self.own
+        if not reply["ok"] and not reply["safe_to_restart"]:
+            self.repair()
+
+    def repair(self):
+        """What people are told to do. Whatever had happened, the look from before comes back, and nothing of ours stays."""
+        if "ENROLL" in self.m.text("/etc/default/limine"):
+            self.enroll()
+        self.m.at("/boot/EFI/BOOT/limine.conf").unlink(missing_ok=True)
+        reply = good(self.m, "undo")
+        assert len(self.alive()) == 2 and reply.get("safe_to_restart", True), reply
+        look = b"".join(self.header().look).decode()
+        assert look in (self.own, self.other) and self.m.splash_in(MAIN) == self.m.splash_in(LTS) == "ink"
+        self.own = look
+        assert not {path for path in self.m.everything() if path not in self.known} and not self.m.names("/var/tmp")
+
+    def step(self):
+        self.luck.choice([self.helper] * 9 + [self.restart, self.update, self.snapshot, self.enroll, self.second_file, self.own_look,
+                                              self.damage])()
+        status = good(self.m, "status")
+        assert bool(status["damaged"]) == (len(self.alive()) < 2), status["damaged"]
+
+
+@pytest.mark.parametrize("seed", range(int(os.environ.get("ONIGIRI_LIVES", 8))))
+def test_a_long_life(factory, seed):
+    life = Life(factory, seed)
+    try:
+        for _ in range(25):
+            life.step()
+        life.repair()
+    except Exception:
+        print(*life.log[-6:], sep="\n")
+        raise
+
+
 def test_only_one_at_a_time(machine):
     with machine.lock(h.LOCK, 0, ""):
         machine.stopped = ""
@@ -972,7 +1353,7 @@ REASONS = {
     "second config": (put("/boot/EFI/BOOT/limine.conf", "timeout: 1\n"), "second menu file"),
     "second config, odd case": (put("/boot/Limine/LIMINE.CONF", "timeout: 1\n"), "second menu file"),
     "second config in boot": (put("/boot/boot/limine.conf", ""), "second menu file"),
-    "enrolled checksum": (enrolled, "checksum of limine.conf"),
+    "enrolled checksum": (enrolled, "checksum of another limine.conf"),
     "enrolling on": (edit("/etc/default/limine", "ESP_PATH", "ENABLE_ENROLL_LIMINE_CONFIG=yes\nESP_PATH"), "protected"),
     "measured": (edit("/boot/limine.conf", "timeout: 5", "measured_boot: yes"), "measured"),
     "no entries": (lambda m: write(m.root, "/boot/limine.conf", conf_of(m).split("\n/")[0]), "no "),
@@ -988,7 +1369,9 @@ REASONS = {
     "kernel without drivers": (lambda m: shutil.rmtree(m.at(f"/usr/lib/modules/{VERSIONS[LTS]}")), "no drivers"),
     "full disk": (lambda m: setattr(m, "space", 5 * h.MB), "not enough room"),
 }
-MENU_ONLY = {"second config", "second config, odd case", "second config in boot", "enrolled checksum", "enrolling on", "measured"}
+MENU_ONLY = {"measured"}
+NOT_SAFE = {"pacman", "enrolled checksum", "binary config", "utf-16 config", "no config", "no entries", "only snapshots",
+            "damaged image", "empty image", "missing kernel", "kernel without drivers"}
 SPLASH_REASONS = {
     "low battery": (low_battery, "battery"),
     "no plymouth": (lambda m: m.at("/usr/bin/plymouthd").unlink(), "Plymouth is not installed"),
@@ -1011,7 +1394,8 @@ def test_reasons_to_refuse(machine, reason, part):
     for command in ("check", "install"):
         reply = ask(machine, command, {part: BOTH[part]})
         assert not reply["ok"] and words in reply["error"], reply
-        assert reply["safe_to_restart"] is (reason != "no config")  # without a menu file the next start may fail
+        assert reply["safe_to_restart"] is (reason not in NOT_SAFE)
+        assert reply["safe_to_restart"] is ("do not restart yet" not in reply["hint"].lower()), "the hint says the same"
         assert machine.everything() == before
     good(machine, "status")
 
@@ -1050,6 +1434,197 @@ def test_notes_about_settings_that_make_repairs_harder(machine):
     edit("/proc/cmdline", "splash", "")(machine)
     notes = " ".join(good(machine, "check", BOTH)["warnings"])
     assert "timeout: 5" in notes and "editor" in notes and "hidden" in notes and "option 'splash'" in notes
+
+
+def cut_menu(keep):
+    """The partition is full: Limine's tool could write only the first part of limine.conf, and no image can be put back."""
+    def prepare(machine):
+        def run(number, argv):
+            if argv[0] == "limine-mkinitcpio":
+                machine.tool(argv)
+                write(machine.root, "/boot/limine.conf", conf_of(machine)[:keep(conf_of(machine))])
+                return h.Done(1, "No space left on device")
+
+        def effect(number, what):
+            if what.startswith("write") and "/initramfs" in what:
+                raise Boom("No space left on device")
+
+        machine.on_run, machine.on_effect = run, effect
+    return prepare
+
+
+@pytest.mark.parametrize("keep", [lambda text: 0, lambda text: text.index(f"  //{LTS}")], ids=["nothing", "one kernel"])
+def test_a_menu_file_that_was_cut_off_never_wins(machine, keep):
+    """It has fewer entries, so it has fewer problems, too."""
+    good(machine, "install", BOTH)
+    write(machine.root, "/boot/limine.conf", conf_of(machine) + "/Old\n  protocol: linux\n  path: boot():/gone\n")
+    cut_menu(keep)(machine)
+    reply = ask(machine, "undo")
+    assert reply["safe_to_restart"] is False and machine.starts(LTS)
+
+
+def test_a_menu_file_cut_off_among_the_snapshots_is_not_kept(machine):
+    before = conf_of(machine)
+    machine.on_run = lambda number, argv: (cut(argv) if argv[0] == "limine-mkinitcpio" else None)
+
+    def cut(argv):
+        machine.tool(argv)
+        write(machine.root, "/boot/limine.conf", conf_of(machine)[:conf_of(machine).index("limine_history/vmlinuz")])
+        return h.Done(1, "No space left on device")
+
+    assert ask(machine, "install", {"splash": splash()})["safe_to_restart"] and conf_of(machine) == before
+
+
+def test_the_menu_file_comes_back_although_something_cannot_be_read(machine, monkeypatch):
+    before, look, broken = conf_of(machine), h.BootFiles.look_into, []
+
+    def look_into(self, path):
+        if broken and "limine_history" in path:
+            raise OSError(5, "Input/output error")
+        return look(self, path)
+
+    def run(number, argv):
+        if argv[0] == "limine-mkinitcpio":
+            broken.append(1)
+            return broken_after(machine, argv)
+
+    monkeypatch.setattr(h.BootFiles, "look_into", look_into)
+    machine.on_run = run
+    ask(machine, "install", {"splash": splash()})
+    assert conf_of(machine) == before and machine.starts(MAIN)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_an_efi_file_that_cannot_be_read_does_not_block_the_way_back(machine):
+    good(machine, "install", BOTH)
+    write(machine.root, "/boot/EFI/vendor/tool.efi", "x", 0)
+    good(machine, "status")
+    good(machine, "undo")
+    assert machine.splash_in(MAIN) == "ink" and "tea house" in conf_of(machine)
+
+
+def test_the_built_in_checksum_is_found_wherever_it_lies(machine):
+    for size in (0, 1, h.MB - 200, h.MB - 140, h.MB - 27, h.MB - 10, h.MB, 2 * h.MB - 100):
+        write(machine.root, "/boot/EFI/x/limine.efi", bytes(size) + b"++CONFIG_B2SUM_SIGNATURE++" + b"ab" * 64 + b"\0rest")
+        assert h.enrolled_checksums(machine, "/boot") == {"/boot/EFI/x/limine.efi": "ab" * 64}, size
+
+
+@pytest.mark.parametrize("command, trouble", [
+    ("undo", low_battery), ("undo", lambda m: setattr(m, "on_run", lambda n, argv: h.Done(1, "") if argv[0] == "limine-mkinitcpio" else None)),
+    ("install", low_battery), ("install", lambda m: m.at("/usr/bin/plymouthd").unlink()),
+], ids=["undo, battery", "undo, build fails", "install, battery", "install, no plymouth"])
+def test_what_was_damaged_before_is_not_called_safe(machine, command, trouble):
+    good(machine, "install", BOTH)
+    write(machine.root, f"{FOLDER}/{MAIN}/initramfs", b"half")
+    write(machine.root, "/boot/limine.conf.onigiri-copy", "older, from before the power cut")
+    trouble(machine)
+    reply = ask(machine, command, {"splash": splash()} if command == "install" else {"parts": ["splash"]})
+    assert not reply["ok"] and reply["safe_to_restart"] is False and "does not match its checksum" in reply["hint"]
+    assert machine.at("/boot/limine.conf.onigiri-copy").read_text().startswith("older"), "it is still needed"
+
+
+def test_a_menu_that_comes_back_beside_a_damaged_image_says_so(machine):
+    good(machine, "install", BOTH)
+    write(machine.root, f"{FOLDER}/{MAIN}/initramfs", b"half")
+    assert good(machine, "undo", {"parts": ["menu"]})["safe_to_restart"] is False
+
+
+def test_an_entry_that_never_worked_is_mentioned_and_no_more(machine):
+    good(machine, "install", BOTH)
+    write(machine.root, "/boot/limine.conf", conf_of(machine) + "/Old\n  protocol: linux\n  path: boot():/gone\n")
+    reply = good(machine, "undo")
+    assert "Old: /gone is missing" in reply["warnings"][-1] and reply.get("safe_to_restart", True)
+
+
+def test_a_warning_of_pacman_does_not_hide_the_kernels(machine):
+    """It comes before the name if a repository was just added and never synchronized."""
+    def warns(number, argv):
+        if argv[:2] == ("pacman", "-Qqo"):
+            return h.Done(0, "warning: database file for 'extra' does not exist (use '-Sy' to download)\n" + machine.tool(argv).out)
+
+    machine.on_run = warns
+    assert good(machine, "install", {"splash": splash()})["rebuilt"] == [MAIN]
+    assert [k["name"] for k in good(machine, "status")["splash"]["kernels"]]
+
+
+def test_the_way_out_for_a_checksum_that_does_not_fit(machine):
+    """Limine's tool renews only the one in EFI/limine."""
+    good(machine, "install", {"splash": splash()})
+    enrolled(machine)
+    assert "sudo limine-enroll-config" in ask(machine, "install", {"menu": menu()})["hint"]
+    write(machine.root, LIMINE, machine.at("/boot/EFI/BOOT/BOOTX64.EFI").read_bytes())
+    write(machine.root, "/boot/EFI/BOOT/BOOTX64.EFI", machine.at(LIMINE).read_bytes().replace(ZERO, b"ab" * 64))
+    assert "--reset /boot/EFI/BOOT/BOOTX64.EFI" in good(machine, "status")["damaged"][0]
+
+
+def test_while_somebody_else_works_on_the_boot_files_it_is_not_safe(machine, monkeypatch):
+    clock = iter(range(10 ** 6))
+    monkeypatch.setattr(h.time, "monotonic", lambda: next(clock))
+    with machine.lock(h.LOCK, 0, ""):
+        assert ask(machine, "install", BOTH)["safe_to_restart"] is False
+
+
+def test_nothing_of_a_power_cut_stays_behind(factory):
+    machine, pictures = factory(), []
+    known = set(machine.everything())
+    machine.on_effect = lambda number, what: pictures.append((what, factory(machine)))
+    good(machine, "install", {"splash": splash()})
+    for what, disk in pictures:
+        good(disk, "undo")
+        assert not {path for path in disk.everything() if path not in known}, what
+
+
+def test_an_old_copy_does_not_send_people_to_kernels_that_are_gone(machine):
+    conf = conf_of(machine)
+    write(machine.root, "/boot/limine.conf.onigiri-copy", conf.replace(MACHINE, "f" * 32))
+    write(machine.root, "/boot/limine.conf.onigiri-before", conf)
+    machine.at("/boot/limine.conf").unlink()
+    assert "limine.conf.onigiri-before /boot/limine.conf" in ask(machine, "undo")["hint"]
+    write(machine.root, "/boot/limine.conf.onigiri-copy", conf)
+    assert "limine.conf.onigiri-copy /boot/limine.conf" in ask(machine, "undo")["hint"]
+
+
+def test_a_state_file_of_the_version_before(machine):
+    good(machine, "install", BOTH)
+    state = json.loads(machine.at(f"{h.STATE}/state.json").read_text())
+    for image in state["images"].values():
+        del image["boot"]
+    write(machine.root, f"{h.STATE}/state.json", json.dumps(state))
+    assert good(machine, "install", BOTH)["rebuilt"] == [MAIN], "so that the next start counts"
+    write(machine.root, "/proc/sys/kernel/random/boot_id", "22222222-bbbb\n")
+    assert good(machine, "install", {"all_kernels": True})["rebuilt"] == [LTS]
+
+
+def test_without_a_boot_id_nothing_counts_as_a_restart(machine):
+    good(machine, "install", BOTH)
+    machine.at("/proc/sys/kernel/random/boot_id").unlink()
+    assert "come last" in ask(machine, "install", {"all_kernels": True})["error"]
+
+
+def test_windows_on_another_disk_is_no_reason_to_doubt_the_rest(machine):
+    write(machine.root, "/boot/limine.conf", conf_of(machine) + "/Windows\n  protocol: efi\n  path: guid(aaaa):/EFI/x.efi\n")
+    assert "Some of its entries" in good(machine, "install", {"menu": menu()})["message"]
+
+
+def test_a_second_menu_file_would_keep_the_old_checksum(machine):
+    write(machine.root, "/boot/EFI/limine/limine.conf", conf_of(machine))
+    assert "second menu file" in ask(machine, "install", {"splash": splash()})["error"]
+
+
+def test_a_failed_signature_is_not_called_safe(machine):
+    good(machine, "install", {"splash": splash()})
+    write(machine.root, *ENROLLING)
+    machine.tool_limine_enroll_config()
+    machine.on_run = lambda number, argv: broken_after(machine, argv) if argv[0].startswith("limine-") else None
+    assert ask(machine, "undo", {"parts": ["splash"]})["safe_to_restart"] is False
+
+
+@pytest.mark.skipif(not shutil.which("setarch"), reason="needs setarch")
+def test_firm_ground_includes_the_kind_of_computer():
+    code = (f"import sys\nsys.path.insert(0, {str(REPO)!r})\nfrom onigiri.boot import helper as h\nh.firm_ground()\n"
+            "print(h.System().run('uname', '-m').out.strip())\n")
+    done = subprocess.run(["setarch", "linux32", sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.stdout.strip() == os.uname().machine, done.stderr
 
 
 # ---------------------------------------------------------------------------------------------------- limine.conf
@@ -1231,6 +1806,19 @@ def test_a_damaged_palette_is_noticed():
     data[data.index(b"PLTE") + 5] ^= 1
     with pytest.raises(h.Refused, match="damaged"):
         h.clean_png(bytes(data), "x", (9, 9))
+
+
+def test_no_pixel_points_behind_the_end_of_the_palette():
+    clean = h.clean_png(png(kind=3, pixel=b"\7", extra=[(b"PLTE", bytes(6))]), "x", (9, 9)).data
+    at = clean.index(b"PLTE")
+    assert struct.unpack(">I", clean[at - 4:at])[0] == 768
+    assert h.clean_png(clean, "x", (9, 9)).data == clean
+
+
+@pytest.mark.parametrize("size, fine", [((1, 500), False), ((500, 1), False), ((40, 100), True), ((100, 40), True)])
+def test_the_background_is_not_enlarged_to_gigabytes(machine, size, fine):
+    request = {"version": 1, "splash": splash(files={"background.png": b64(png(*size))})}
+    assert ask(machine, "check", request)["ok"] is fine
 
 
 def test_a_picture_that_unpacks_to_gigabytes_never_gets_the_memory():
@@ -1447,6 +2035,19 @@ def test_it_stands_on_firm_ground():
     assert handed_down('trap "" CHLD') in ("1 -1", "refused")
     if os.geteuid():
         assert handed_down("ulimit -t 9") == "refused", "limits that cannot be lifted are a reason not to start"
+
+
+@pytest.mark.skipif(not shutil.which("setarch"), reason="needs setarch")
+def test_it_does_not_believe_that_this_is_another_computer():
+    """mkinitcpio would ask 'uname -m' and build a boot image without the way to the 64-bit loader."""
+    code = ("import os, sys\n"
+            f"sys.path.insert(0, {str(REPO)!r})\n"
+            "from onigiri.boot import helper as h\n"
+            "h.native_personality()\n"
+            "print(h.System().run('uname', '-mr').out.strip())\n")
+    plain = subprocess.run(["uname", "-mr"], capture_output=True, text=True).stdout.strip()
+    spoofed = subprocess.run(["setarch", "linux32", "--uname-2.6", sys.executable, "-c", code], capture_output=True, text=True)
+    assert spoofed.stdout.strip() == plain, spoofed.stderr
 
 
 # ---------------------------------------------------------------------------------------------------- packaging
