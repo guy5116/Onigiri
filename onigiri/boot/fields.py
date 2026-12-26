@@ -10,7 +10,7 @@ SPLASH_STYLES = ("onigiri", "grains", "ring", "dots", "pulse", "minimal")
 BOOT_FIELDS: tuple[Field, ...] = (
     Field("boot.title", "line", "Menu title", "Shown above the boot menu. Without one, the name of your system."),
     Field("boot.menu_style", "enum", "Menu picture",
-          "hills and mark are drawn from your colours, plain is only the background colour, wallpaper is a photo.",
+          "Hills and mark are drawn from your colours, plain is only the background colour, wallpaper is a photo.",
           default=lambda r: "wallpaper" if r("boot.wallpaper") else "hills", choices=MENU_STYLES),
     Field("boot.wallpaper", "path", "Menu wallpaper",
           "Image file for the style wallpaper. Without one, that style uses the wallpaper of your desktop."),

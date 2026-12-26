@@ -6,7 +6,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
-declare -A shards=([tests/test_boot_client.py]=12 [tests/test_boot_helper.py]=6)      # slow files, run in this many parts
+declare -A shards=([tests/test_gui.py]=10 [tests/test_boot_client.py]=12 [tests/test_boot_helper.py]=6)      # slow files, run in this many parts
 logs=$(mktemp -d); clean() { local i; for i in 1 2 3 4 5; do rm -rf "${logs:?}" 2>/dev/null && return; sleep 0.3; done; }  # fish may still be writing
 trap clean EXIT
 if [ $# -gt 0 ]; then files=("${@/#/tests/test_}"); files=("${files[@]/%/.py}"); else files=(tests/test_*.py); fi

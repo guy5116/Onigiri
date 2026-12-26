@@ -42,7 +42,12 @@ onigiri keys set Mod+T 'spawn "kitty"'             # change a hotkey
 onigiri keys                                       # all hotkeys, and where each comes from
 ```
 
-The window does the same things and shows the result while you edit.
+The window does the same things and shows the result while you edit. Before anything changes, you see what it will be, app by app
+and line by line.
+
+| | |
+| --- | --- |
+| ![Colours](docs/images/colours.png) | ![Review](docs/images/review.png) |
 
 ## What it themes
 

@@ -137,14 +137,14 @@ class Boot:
         if all_kernels:
             return self._call("install", request={"version": 1, "all_kernels": True})
         if not request:
-            raise BootError("there is nothing to install")
+            raise _not_started("there is nothing to install")
         return self._call("install", request=request)
 
     def undo(self, parts: Sequence[str] = PARTS) -> dict[str, Any]:
         """Back to the look from before Onigiri."""
         wanted = [p for p in PARTS if p in parts]
         if not wanted:
-            raise BootError("say what to bring back: menu, splash or both")
+            raise _not_started("say what to bring back: menu, splash or both")
         return self._call("undo", request={"version": 1, "parts": wanted})
 
     def backup(self, note: str = "") -> dict[str, Any]:
@@ -157,7 +157,7 @@ class Boot:
 
     def restore(self, id: str) -> dict[str, Any]:
         if not _ID.match(id):
-            raise BootError(f"{id!r} is not the name of a boot backup", "See: onigiri boot list")
+            raise _not_started(f"{id!r} is not the name of a boot backup", "See: onigiri boot list")
         return self._call("restore", id)
 
     def _call(self, action: str, *args: str, request: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -167,10 +167,10 @@ class Boot:
                     "message": f"Sandbox: the helper would have been asked to {action}. Nothing was changed."}
         problem = self.helper_problem()
         if problem:
-            raise BootError("the boot menu and splash need a small helper that runs as root", problem)
+            raise _not_started("the boot menu and splash need a small helper that runs as root", problem)
         pkexec = self.ctx.runner.which("pkexec")
         if not pkexec:
-            raise BootError("pkexec is not installed, so nobody can ask for your password", "Install polkit.")
+            raise _not_started("pkexec is not installed, so nobody can ask for your password", "Install polkit.")
         argv = [pkexec, str(HELPER), action, *args]
         self.ctx.runner.log.append(tuple(argv))
         return self._talk(argv, action, json.dumps(request or {"version": 1}).encode())
@@ -188,7 +188,7 @@ class Boot:
             try:
                 process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
             except OSError as error:
-                raise BootError(f"pkexec could not be started: {error.strerror}") from None
+                raise _not_started(f"pkexec could not be started: {error.strerror}") from None
             threading.Thread(target=_send, args=(process.stdin, payload), daemon=True).start()
             threading.Thread(target=_listen, args=(process, answers, news), daemon=True).start()
             for text in iter(news.get, ""):
@@ -348,6 +348,13 @@ def _parse(line: bytes) -> dict[str, Any] | None:
     except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
+
+
+def _not_started(message: str, hint: str = "") -> BootError:
+    """The helper never ran, so nothing can have changed."""
+    error = BootError(message, hint)
+    error.safe_to_restart = True
+    return error
 
 
 def _verdict(error: BootError, action: str, safe: bool | None) -> BootError:

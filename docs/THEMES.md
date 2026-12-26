@@ -249,7 +249,7 @@ When you import a theme from somebody else, hotkeys that start programs are left
 | Setting | What it is | Values | If missing |
 | --- | --- | --- | --- |
 | `title` | Menu title. Shown above the boot menu. Without one, the name of your system. | text | left alone |
-| `menu_style` | Menu picture. hills and mark are drawn from your colours, plain is only the background colour, wallpaper is a photo. | `hills`, `mark`, `plain`, `wallpaper` | derived |
+| `menu_style` | Menu picture. Hills and mark are drawn from your colours, plain is only the background colour, wallpaper is a photo. | `hills`, `mark`, `plain`, `wallpaper` | derived |
 | `wallpaper` | Menu wallpaper. Image file for the style wallpaper. Without one, that style uses the wallpaper of your desktop. | file | left alone |
 | `wallpaper_dim` | Darken the wallpaper. 0 is as bright as readable text allows, 1 hides the picture. Light themes brighten it instead. | number, 0 to 1 | `0.25` |
 | `show_help` | Show the keys. The lines that explain the keys of the boot menu. | true or false | `true` |

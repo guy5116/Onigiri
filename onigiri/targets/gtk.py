@@ -45,18 +45,18 @@ def _subfolders(*folders: Path) -> list[Path]:
     return found
 
 
-def _icon_folders(ctx: Ctx) -> list[Path]:
+def icon_folders(ctx: Ctx) -> list[Path]:
     return _subfolders(ctx.data / "icons", ctx.home / ".icons", *(d / "icons" for d in _data_dirs()))
 
 
 def installed_cursor_themes(ctx: Ctx) -> list[str]:
-    return sorted({p.name for p in _icon_folders(ctx) if p.name != "default" and (p / "cursors").is_dir()}, key=str.lower)
+    return sorted({p.name for p in icon_folders(ctx) if p.name != "default" and (p / "cursors").is_dir()}, key=str.lower)
 
 
 def installed_icon_themes(ctx: Ctx) -> list[str]:
     """Without cursor-only themes, and without hicolor and the like, which only fill gaps in other themes."""
     names = set()
-    for folder in _icon_folders(ctx):
+    for folder in icon_folders(ctx):
         try:
             text = (fsio.read_bytes(folder / "index.theme") or b"").decode("utf-8", "replace")
         except (OnigiriError, OSError):
