@@ -66,8 +66,8 @@ theme. [docs/TARGETS.md](docs/TARGETS.md) says what changes in each app, [docs/T
 onigiri backup create "before the weekend"     # all configs that Onigiri knows, at any time
 onigiri backup list
 onigiri backup diff latest                     # what going back would change
-onigiri backup restore latest                  # everything, or only: --only kitty niri
-onigiri backup export latest ~/backup.tar.gz
+onigiri backup restore latest                  # everything, or only: --only kitty,niri
+onigiri backup export latest --to ~/backup.tar.gz
 ```
 
 The first `apply` makes a full backup called "before Onigiri" and keeps it. Every later change is backed up as well. Backups are

@@ -25,4 +25,4 @@ export HOME=$box XDG_CONFIG_HOME=$box/.config XDG_DATA_HOME=$box/.local/share XD
        XDG_CACHE_HOME=$box/.cache ONIGIRI_SANDBOX=1 PYTHONPATH=$here
 unset CLAUDE_CONFIG_DIR NIRI_CONFIG
 if [ "${1:-}" = --shell ]; then cd "$box"; exec bash; fi
-exec python3 -m onigiri "$@"
+exec python3 -P -m onigiri "$@"

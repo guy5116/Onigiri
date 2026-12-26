@@ -32,17 +32,23 @@ if [ -e "$bin" ] && ! grep -q 'onigiri' "$bin"; then echo "$bin already exists a
 rm -rf "${app:?}.new"; mkdir -p "$app.new" "$(dirname "$bin")" "$(dirname "$desktop")" "$(dirname "$icon")"
 cp -r "$here/onigiri" "$here/packaging" "$here/docs" "$app.new/"
 find "$app.new" -name __pycache__ -type d -prune -exec rm -rf {} +
+# A script of its own instead of `python3 -m onigiri`, which would also load modules from the folder you happen to be in
+printf '%s\n' 'import sys' 'from onigiri.cli import main' 'sys.exit(main())' > "$app.new/run.py"
 python3 -m compileall -q "$app.new/onigiri"
 rm -rf "${app:?}.old"; [ ! -d "$app" ] || mv "$app" "$app.old"
 mv "$app.new" "$app"; rm -rf "${app:?}.old"
 
-cat > "$bin.tmp" <<STARTER
-#!/bin/sh
-# starts onigiri; installed by install.sh
-PYTHONPATH="$app\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -m onigiri "\$@"
-STARTER
+single=${app//"'"/"'\\''"}
+printf '%s\n' '#!/bin/sh' '# starts onigiri; installed by install.sh' "exec python3 '$single/run.py' \"\$@\"" > "$bin.tmp"
 chmod 755 "$bin.tmp"; mv "$bin.tmp" "$bin"
-sed "s|^Exec=onigiri|Exec=$bin|" "$here/packaging/io.github.guy5116.onigiri.desktop" > "$desktop"
+# in Exec= a path has to be quoted twice: for the file, and for whoever splits it into words
+python3 - "$bin" "$here/packaging/io.github.guy5116.onigiri.desktop" "$desktop" <<'PYTHON'
+import re, sys
+program, source, target = sys.argv[1:]
+quoted = '"' + re.sub(r'([\\"`$])', r"\\\1", program).replace("\\", "\\\\").replace("%", "%%") + '"'
+with open(source) as a, open(target, "w") as b:
+    b.write(a.read().replace("Exec=onigiri", "Exec=" + quoted))
+PYTHON
 [ ! -f "$here/packaging/onigiri.svg" ] || cp "$here/packaging/onigiri.svg" "$icon"
 if command -v fish >/dev/null; then mkdir -p "$(dirname "$completions")"; "$bin" completions fish > "$completions"; fi
 
