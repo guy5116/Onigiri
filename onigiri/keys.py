@@ -19,7 +19,7 @@ import html
 import os
 import re
 import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from onigiri import fsio, kdl, tomltext
 from onigiri.errors import OnigiriError, ThemeError
+from onigiri.stage import count, visible
 
 if TYPE_CHECKING:
     from onigiri.ctx import Ctx
@@ -314,6 +315,23 @@ def runs_command(action: str) -> bool:
     except kdl.KdlError:
         return True
     return any(node.name in _RUNS or node.name not in ACTIONS for node in nodes)
+
+
+def readable(action: str) -> str:
+    """The action as it is, for people who have to decide whether to trust it: nothing is left out or invisible, and a long gap,
+    which could push the rest out of sight, is said in words."""
+    return re.sub("[\\s\u115f\u1160\u2800\u3164\uffa0]{4,}", lambda gap: f" [{len(gap[0])} spaces] ", visible(action))
+
+
+def upsetting(binds: Mapping[str, str]) -> list[str]:
+    """What these hotkeys take away or interrupt, for somebody who did not write them. None of them starts a program."""
+    off = [combo for combo, action in binds.items() if action == DISABLED]
+    found = [f"it turns {count(len(off), 'hotkey')} off: {', '.join(off[:6])}{' and more' * (len(off) > 6)}"] if off else []
+    for name, what in (("suspend", "suspends the computer"), ("power-off-monitors", "turns the screens off"), ("quit", "ends the session")):
+        combos = [combo for combo, action in binds.items() if action.split(" ")[0] == name]
+        if combos:
+            found.append(f"{', '.join(combos[:3])}{' and more' * (len(combos) > 3)} {what}")
+    return found
 
 
 def describe(action: str) -> str:

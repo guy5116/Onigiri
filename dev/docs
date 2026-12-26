@@ -53,7 +53,8 @@ Rules that hold everywhere:
 
 The left side is a key combination as in niri's own config, the right side an action as in niri's own config, or `off`.
 Hotkeys in a theme belong to that theme. For hotkeys that you want with every theme, use `onigiri keys set`.
-When you import a theme from somebody else, hotkeys that start programs are left out unless you ask for them.
+When you import a theme from somebody else, hotkeys that start programs are left out unless you ask for them. If you copy a theme
+folder of somebody else into yours by hand, nobody asks: look at its `[keys]` first.
 
 ## All settings
 

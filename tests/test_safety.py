@@ -469,11 +469,11 @@ def test_a_full_disk_keeps_the_journal(ctx, engine, theme, monkeypatch):  # noqa
     before, plan, real, writes = tree(ctx), engine.plan(theme), fsio.atomic_write, []
     engine._baseline(plan)
 
-    def full(path, data, mode=None):
+    def full(path, data, mode=None, **more):
         writes.append(path)
         if path.is_relative_to(ctx.config) and len([p for p in writes if p.is_relative_to(ctx.config)]) > 1:
             raise OSError(errno.ENOSPC, "No space left on device")
-        return real(path, data, mode)
+        return real(path, data, mode, **more)
 
     with monkeypatch.context() as patch:
         patch.setattr(fsio, "atomic_write", full)
@@ -793,11 +793,33 @@ def test_no_code_in_the_settings_of_an_imported_backup(ctx, engine, tmp_path, pr
         ctx.providers[provider].set({key: value})
 
 
+@pytest.mark.parametrize("key, value", [
+    ("tide_right_prompt_suffix", ["\\e]52;c;ZXZpbA==\\a"]),  # fish_right_prompt runs string unescape
+    ("tide_character_icon", ["-e", "\\e]52;c;ZXZpbA==\\a"]), ("tide_git_icon", ["-e", "\\", "e]0;evil"]),  # echo -ns $icon
+    ("tide_left_prompt_items", ["pwd", "x/evil"]),  # _tide_item_x/evil is a program in the folder you are in
+    ("tide_context_hostname_parts", ["1})(?<PATH>"])])  # a named group sets the variable
+def test_no_disguised_code_for_the_prompt(ctx, engine, tmp_path, key, value):  # noqa: F811
+    made = engine.backups.import_(archive(tmp_path / "x.tar.gz", listing(settings=[["fish", key, json.dumps(value)]])))
+    with pytest.raises(BackupError, match="code or nonsense"):
+        engine.restore(made.id)
+
+
+def test_your_own_escapes_can_be_put_back(ctx):
+    """Tide shows '\\ue0b0' as an arrow. If you wrote it that way, undo has to be able to write it again."""
+    ctx.providers["fish"].set({"tide_right_prompt_suffix": json.dumps(["\\ue0b0"]), "tide_context_hostname_parts": '["2"]'})
+
+
+@pytest.mark.parametrize("name", ["cava/config", "swaylock/config", "swaylock/x.c", "niri/config.kdl", "fish/config.fish"])
+def test_configs_that_can_do_more_than_look_different(engine, name):  # noqa: F811
+    """cava writes into raw_target, and swaylock-effects compiles and loads what effect-custom names."""
+    assert engine.backups.can_run(b.Entry("config", name, "0" * 64, 1))
+
+
 def test_values_that_are_only_unusual(ctx):
     fish = desktop.FishVars(ctx)
     for key, value in (("tide_prompt_icon_connection", ["─"]), ("tide_pwd_icon", ["\ue5ff"]), ("tide_character_icon", ["$"]),
                        ("tide_left_prompt_items", ["pwd", "git"]), ("tide_time_format", ["%H:%M"]), ("tide_pwd_icon_home", [])):
-        assert fish.harmless(key, json.dumps(value)), key
+        assert fish.fit_for_import(key, json.dumps(value)), key
 
 
 # ---- a second look: what else could go wrong
@@ -957,3 +979,296 @@ def test_an_export_does_not_replace_other_files(ctx, engine, tmp_path):  # noqa:
     assert notes.read_text() == "mine"
     for _ in range(2):  # last week's export may go
         engine.backups.export(made.id, tmp_path / "x.tar.gz")
+
+
+# ---- a drive that is not here right now, behind a link
+def unplug(ctx, *names):
+    """These live on a drive. Returns how to take it away, and how to bring it back."""
+    drive, elsewhere = ctx.home / "drive", ctx.home / "elsewhere"
+    drive.mkdir()
+    for name in names:
+        shutil.move(ctx.config / name, drive / name.replace("/", "-"))
+        (ctx.config / name).symlink_to(drive / name.replace("/", "-"))
+    return lambda: drive.rename(elsewhere), lambda: elsewhere.rename(drive)
+
+
+@pytest.mark.parametrize("name", ["fake", "fake/main.conf"])
+def test_nothing_is_changed_where_a_drive_is_missing(ctx, engine, theme, name):  # noqa: F811
+    take, bring = unplug(ctx, name)
+    take()
+    plan = engine.plan(theme)
+    assert "does not exist" in plan.fatal[0].message
+    with pytest.raises(ApplyError):
+        engine.apply(plan)
+    assert not (ctx.home / "drive").exists(), "the drive could not be mounted any more"
+    bring()
+    assert engine.plan(theme).files
+
+
+@pytest.mark.parametrize("name", ["fake", "fake/main.conf"])
+def test_undo_and_eject_wait_for_the_drive(ctx, engine, theme, name):  # noqa: F811
+    take, bring = unplug(ctx, name)
+    before = {path: path.read_bytes() for path in (ctx.config / "fake").glob("*")}
+    for back in (engine.undo, engine.eject):
+        engine.apply(engine.plan(theme))
+        take()
+        outcome = back()
+        assert "does not exist" in outcome.left[0] and engine.state()["theme"] == "test"
+        bring()
+        assert not back().left and engine.state()["theme"] == ""
+        assert {path: path.read_bytes() for path in (ctx.config / "fake").glob("*")} == before
+
+
+def test_a_dead_link_from_long_ago_does_not_stop_eject(ctx, engine, theme, second):  # noqa: F811
+    shutil.rmtree(ctx.config / "second")
+    (ctx.config / "second").symlink_to(ctx.home / "nowhere")
+    engine.apply(engine.plan(theme, ["fake"]))
+    assert not engine.eject().left and engine.state()["theme"] == "" and not engine.traces()
+
+
+def test_a_backup_does_not_say_that_what_is_away_did_not_exist(ctx, engine, monkeypatch):  # noqa: F811
+    """Else restoring it would delete the config when the drive is back."""
+    monkeypatch.setattr(Fake, "sources", lambda self, ctx: Sources([ctx.config / "fake/main.conf"], []))
+    take, bring = unplug(ctx, "fake")
+    take()
+    made = engine.backup_now()
+    assert any("main.conf" in text and "does not exist" in text for text in made.skipped)
+    bring()
+    assert not engine.restore(made.id).files
+
+
+# ---- other programs
+def test_an_edit_while_the_new_content_is_written(ctx, engine, theme, monkeypatch):  # noqa: F811
+    """On a slow disk that takes a moment, and an editor may save in it."""
+    plan, path, real, edits = engine.plan(theme), ctx.config / "fake/main.conf", os.fchmod, ["my last line\n"]
+    engine._baseline(plan)
+
+    def fchmod(fd, mode):
+        real(fd, mode)
+        if edits and os.path.dirname(os.readlink(f"/proc/self/fd/{fd}")) == str(path.parent):
+            path.write_text(path.read_text() + "\n" + edits.pop())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", fchmod)
+        with pytest.raises(ApplyError, match="changed by another program"):
+            engine.apply(plan)
+    assert path.read_text() == "font 12\n# my comment\nmy last line\n" and not engine.interrupted()
+
+
+def test_a_plan_from_before_another_change(ctx, engine, theme):  # noqa: F811
+    """The window has planned, then somebody applies another theme in a terminal. The plan may leave out what was right then."""
+    engine.apply(engine.plan(theme))
+    plan = engine.plan(theme)
+    other = e.Engine(ctx)
+    other.apply(other.plan(painted()))
+    with pytest.raises(ConflictError, match="another Onigiri"):
+        engine.apply(plan)
+    assert engine.state()["theme"] == "other"
+
+
+def test_a_program_that_only_says_yes(ctx, engine, theme, monkeypatch):  # noqa: F811
+    """gsettings without dconf, or fish with a write-protected fish_variables."""
+    monkeypatch.setattr(ctx.providers["gsettings"], "set", lambda values: [])
+    outcome = engine.apply(engine.plan(theme))
+    assert any("still answers with the old values" in text and "cursor-size" in text for text in outcome.messages)
+    assert engine.state()["originals"][f"gsettings {SIZE}"]["ours"] == ["30"]
+
+
+def test_no_change_that_could_not_be_taken_back(ctx, engine, theme):  # noqa: F811
+    values = ctx.providers["gsettings"].values
+    values[SIZE] = odd = "4\x1b8"
+    plan = engine.plan(theme)
+    assert not plan.settings and "cursor-size" in plan.notes[0]
+    engine.apply(plan)
+    engine.undo()
+    assert values[SIZE] == odd
+
+
+# ---- after an accident
+def test_no_backup_of_half_a_change(ctx, engine, theme, monkeypatch):  # noqa: F811
+    before = tree(ctx)
+    die(engine, engine.plan(theme), monkeypatch)
+    with pytest.raises(ConflictError, match="cut off"):
+        engine.backup_now("before the weekend")
+    made = engine.backup_now("before the weekend")
+    assert tree(ctx) == before and made.settings == [("gsettings", SIZE, "48")]
+
+
+def test_a_recovery_that_was_cut_off_leaves_one_step(ctx, engine, theme, noctalia, monkeypatch):  # noqa: F811
+    die(engine, engine.plan(theme), monkeypatch)
+    noctalia.silent, real = True, fsio.remove
+    with monkeypatch.context() as patch:
+        patch.setattr(fsio, "remove", lambda path: raises(Dead())() if path.name == "journal.json" else real(path))
+        with pytest.raises(Dead):
+            recover(engine)
+    assert "except" in recover(engine) and len(engine.state()["history"]) == 1
+    noctalia.silent = False
+    assert not engine.undo().left
+    assert noctalia.values["wallpaper"] == "/mine.png" and not engine.state()["history"] and not engine.state()["originals"]
+
+
+def test_what_a_file_system_brought_back_is_swept(ctx, engine, theme):  # noqa: F811
+    """btrfs did this once in fifty power cuts."""
+    stray = ctx.config / "fake/.onigiri-abcd1234.tmp"
+    stray.write_text("half")
+    engine.apply(engine.plan(theme))
+    assert not stray.exists()
+
+
+# ---- what cannot be replaced, although it looks as if it could: a file with something mounted on it, `chattr +a` on its folder
+@pytest.mark.parametrize("command", ["undo", "eject", "restore"])
+def test_a_file_that_cannot_be_replaced_stops_nobody_else(ctx, engine, theme, second, monkeypatch, command):  # noqa: F811
+    made = engine.backup_now()
+    before = tree(ctx)
+    engine.apply(engine.plan(theme))
+    run = {"undo": engine.undo, "eject": engine.eject, "restore": lambda: restore(engine, made.id)}[command]
+    real = os.replace
+
+    def busy(source, target):
+        if str(target).endswith("x.conf"):
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        real(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", busy)
+        outcome = run()
+    assert len(outcome.left) == 1 and "x.conf" in outcome.left[0] and "busy" in outcome.left[0]
+    now = tree(ctx)
+    assert now["fake/main.conf"] == before["fake/main.conf"] and b"onigiri" in now["second/x.conf"]
+    assert engine.state()["theme"] == "test" and not engine.interrupted()
+    assert not run().left
+    assert tree(ctx) == before and engine.state()["theme"] == ""
+
+
+def test_a_mounted_file_is_noticed_before(tmp_path, monkeypatch):
+    path = tmp_path / "a b.conf"
+    path.write_text("mine")
+    table = f"36 35 98:0 /x {str(path).replace(' ', chr(92) + '040')} rw,noatime - ext4 /dev/x rw\n".encode()
+    real = type(path).read_bytes
+    monkeypatch.setattr(type(path), "read_bytes", lambda self: table if str(self) == "/proc/self/mountinfo" else real(self))
+    assert "mounted" in fsio.locked(path) and not fsio.locked(tmp_path / "other.conf")
+
+
+# ---- other folders than back then
+def test_eject_says_what_it_does_not_reach(ctx, engine, theme, monkeypatch, home):  # noqa: F811
+    engine.apply(engine.plan(theme))
+    before = ctx.config
+    ctx.config = home / "elsewhere"
+    outcome = engine.eject()
+    assert any("fake/main.conf" in text and "XDG_CONFIG_HOME" in text for text in outcome.left)
+    assert engine.state()["theme"] == "test"
+    ctx.config = before
+    assert not engine.eject().left and engine.state()["theme"] == ""
+
+
+# ---- the first backup
+@pytest.mark.parametrize("how", ["folder", "one"])
+def test_a_first_backup_that_was_deleted_is_made_again(ctx, engine, theme, how):  # noqa: F811
+    engine.apply(engine.plan(theme))
+    first = engine.state()["baseline"]
+    shutil.rmtree(engine.backups.dir) if how == "folder" else engine.backups.delete(first)
+    engine.apply(engine.plan(painted()))
+    assert engine.state()["baseline"] == first, "a theme is in place, so this is not how it was before Onigiri"
+    engine.eject()
+    engine.apply(engine.plan(theme))
+    made = engine.backups.load(engine.state()["baseline"])
+    assert made.note == e.BASELINE and made.id != first
+
+
+@pytest.mark.parametrize("command", ["apply", "eject"])
+def test_lost_notes_are_not_kept_quiet(ctx, engine, theme, command):  # noqa: F811
+    """The cursor is still the theme's, and now nobody knows that any more. Its old value is in the first backup."""
+    engine.apply(engine.plan(theme))
+    first = engine.state()["baseline"]
+    (ctx.own_state / "state.json").unlink()
+    outcome = engine.apply(engine.plan(painted())) if command == "apply" else engine.eject()
+    assert any("cursor-size" in text and first in text for text in outcome.messages)
+
+
+def test_a_linked_folder_goes_back_to_before_onigiri_too(ctx, engine, monkeypatch, tmp_path, theme):  # noqa: F811
+    """stow and others link folders inside of a config folder. A full backup leaves them out."""
+    (tmp_path / "dots").mkdir()
+    (ctx.config / "fake/conf.d").symlink_to(tmp_path / "dots")
+    (tmp_path / "dots/mine.conf").write_text("mine\n")
+    own = ctx.config / "fake/conf.d/onigiri.conf"
+
+    def render(self, theme, stage):
+        stage.write(own, theme["colors.accent"])
+        stage.set_block(own.with_name("mine.conf"), "x", "include", comment="#")
+
+    def eject(self, stage):
+        stage.delete(own)
+        stage.remove_block(own.with_name("mine.conf"), "x")
+
+    monkeypatch.setattr(Fake, "render", render)
+    monkeypatch.setattr(Fake, "eject", eject)
+    engine.apply(engine.plan(theme))
+    themed = engine.backup_now("themed")
+    restore(engine, engine.state()["baseline"])
+    assert not own.exists() and own.with_name("mine.conf").read_text() == "mine\n" and not engine.traces()
+    engine.apply(engine.plan(painted()))
+    assert any("conf.d/onigiri.conf is not in this backup" in text for text in engine.restore(themed.id).notes)
+
+
+def test_an_app_that_is_not_here_has_no_settings(ctx, engine, monkeypatch):  # noqa: F811
+    """"Not set" would mean that restoring takes away what somebody has set since."""
+    monkeypatch.setattr(ctx.providers["gsettings"], "installed", lambda: False)
+    assert engine.backup_now("x", ["fake"]).settings == []
+
+
+def test_notes_of_a_newer_version_are_not_damaged(ctx, engine, theme):  # noqa: F811
+    engine.apply(engine.plan(theme))
+    file = ctx.own_state / "state.json"
+    raw = json.loads(file.read_text())
+    assert raw["format"] == e.FORMAT
+    file.write_text(json.dumps(raw | {"format": e.FORMAT + 1, "history": [{"another": "shape"}]}))
+    kept = file.read_bytes()
+    for run in (lambda: engine.apply(engine.plan(painted())), engine.undo, engine.eject):
+        with pytest.raises(OnigiriError, match="newer"):
+            run()
+    assert file.read_bytes() == kept
+
+
+def test_a_hard_link_is_named(ctx, engine, theme):  # noqa: F811
+    os.link(ctx.config / "fake/main.conf", ctx.home / "main.conf")
+    assert "hard link" in engine.plan(theme).notes[0]
+    engine.apply(engine.plan(theme))
+    assert not engine.plan(painted()).notes
+
+
+def test_only_a_backup_is_replaced_by_an_export(ctx, engine, tmp_path):  # noqa: F811
+    made, other = engine.backup_now(), tmp_path / "photos.tar.gz"
+    with tarfile.open(other, "w:gz") as tar:
+        tar.addfile(tarfile.TarInfo("photo.jpg"))
+    kept = other.read_bytes()
+    with pytest.raises(BackupError, match="not a backup"):
+        engine.backups.export(made.id, other)
+    assert other.read_bytes() == kept
+    mine = engine.backups.export(made.id, tmp_path / "mine.tar.gz")
+    assert engine.backups.export(made.id, mine) == mine
+
+
+# ---- time
+def test_work_does_not_grow_with_the_past(ctx, engine, theme, second, monkeypatch):  # noqa: F811
+    for i in range(6):
+        engine.apply(engine.plan(painted(f"#0000{i}0")))
+    calls = {"_stored": 0, "_parse": 0}
+
+    def count(owner, name):
+        real = getattr(owner, name)
+
+        def call(*args):
+            calls[name] += 1
+            return real(*args)
+        monkeypatch.setattr(owner, name, call)
+
+    count(engine, "_stored")
+    count(engine.backups, "_parse")
+    engine.plan(theme)
+    assert calls["_stored"] == 1, "the notes are read once, not for every app"
+    before = len(engine.backups._ids())
+    calls["_parse"] = 0
+    assert engine.backups.thin_out(1, protect=()) == 0 and calls["_parse"] == before, "undo needs them all"
+    engine._save_state(engine.state() | {"history": []})
+    calls["_parse"] = 0
+    assert engine.backups.thin_out(1) and calls["_parse"] == before, "each list is read once"

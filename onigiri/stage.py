@@ -92,6 +92,7 @@ class Stage:
         self._disk: dict[Path, bytes | None] = parent._disk if parent else {}  # what we saw, to notice other writers
         self._live: dict[tuple[str, str], str | None] = parent._live if parent else {}  # the same for settings
         self._same: dict[str, Path] = parent._same if parent else {}  # real file -> the name under which it was changed first
+        self._made: set[Path] = parent._made if parent else set()  # files that held nothing but our lines
         self._settings: dict[tuple[str, str], str | None] = {}
         self.notes: list[str] = []  # things worth telling the person, e.g. "your fastfetch function overrides this"
 
@@ -171,12 +172,16 @@ class Stage:
                  f"{body.rstrip(chr(10))}\n{before}{_END} {name}{after}\n")
         text = self.read(path) or ""
         span = self._find_block(path, text, name)
+        # A blank line between, also if the file is empty. Without one, remove_block knows that the last line did not end, or
+        # that there was no file at all. Some targets take their lines out first and add them again
+        key = self._key(path)
+        gap = "\n" if text or self._disk[key] is not None and key not in self._made else ""
         if span:
             new = text[:span[0]] + block + text[span[1]:]
         elif at == "start":
-            new = block + ("\n" + text if text else "")
-        else:  # a blank line in front, or none if the last line did not end: so remove_block knows how it was
-            new = text + ("\n" if text else "") + block
+            new = block + gap + text
+        else:
+            new = text + gap + block
         self.write(path, new)
 
     def remove_block(self, path: Path, name: str) -> bool:
@@ -187,14 +192,18 @@ class Stage:
         if not span:
             return False
         head, tail = text[:span[0]], text[span[1]:]
-        if not tail:
-            head = head.removesuffix("\n")
-        if not head and tail.startswith("\n"):  # likewise, for blocks at the start
-            tail = tail[1:]
-        if not (head + tail).strip() and not path.is_symlink():  # a link was there before us
-            self.delete(path)  # the file held nothing but our block
-        else:
-            self.write(path, head + tail)
+        gap = "\r\n" if text[:span[1]].endswith("\r\n") else "\n"  # an editor may have changed all line ends
+        if not head and not tail and not path.is_symlink():  # a link was there before us
+            self._made.add(self._key(path))
+            self.delete(path)  # there was no file before our block
+            return True
+        ours_follows = tail.startswith(gap) and _BEGIN in tail[len(gap):].split("\n", 1)[0]
+        ours_before = tail.startswith(gap) and _END in head.removesuffix(gap).rstrip("\r\n").rpartition("\n")[2]
+        if not tail or head and (ours_follows or ours_before):  # each block brought one blank line
+            head = head.removesuffix(gap)
+        elif not head:  # likewise, for blocks at the start
+            tail = tail.removeprefix(gap)
+        self.write(path, head + tail)
         return True
 
     # ---- settings that are not files (see desktop.py)

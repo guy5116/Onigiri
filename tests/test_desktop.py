@@ -1,10 +1,11 @@
 """The providers, against a stand-in for the programs. The real ones are never called."""
 
 import json
+import time
 
 import pytest
 
-from onigiri.ctx import Result
+from onigiri.ctx import Result, Runner
 from onigiri.desktop import FishVars, GSettings, Noctalia, alike
 from onigiri.errors import OnigiriError
 
@@ -22,9 +23,9 @@ def answers_with(ctx, installed, monkeypatch):
     return pretend
 
 
-@pytest.fixture
-def shell(ctx, installed, monkeypatch):
-    """A Noctalia with two monitors that remembers what it is told."""
+@pytest.fixture(params=[1, 0], ids=["refuses_with_1", "refuses_with_0"])
+def shell(ctx, installed, monkeypatch, request):
+    """A Noctalia with two monitors that remembers what it is told. Refusals go to stdout, in 5.8.0 with exit code 1."""
     installed("noctalia", "niri")
     answers = {
         "config-get theme.source": "'wallpaper'", "config-get theme.wallpaper_scheme": "'dysfunctional'",
@@ -32,14 +33,17 @@ def shell(ctx, installed, monkeypatch):
         "wallpaper-get eDP-1": "/p/a.png", "color-scheme-get": "custom Favourite", "theme-mode-get": "dark"}
     told = []
 
+    def answer(text):
+        return Result(request.param if text.startswith("error") else 0, text)
+
     def run(argv, *, effect=True, **_):
         if argv[:2] == ["niri", "msg"]:
             return Result(0, json.dumps({"eDP-1": {}, "DP-1": {}, "bad name; rm": {}}))
         words = " ".join(argv[2:])
         if effect:
             told.append(words)
-            return Result(0, answers.get(words, "ok"))
-        return Result(0, answers[words]) if words in answers else Result(0, "error: path not found")
+            return answer(answers.get(words, "ok"))
+        return answer(answers.get(words, f"error: path not found: {argv[-1]}"))
 
     monkeypatch.setattr(ctx.runner, "run", run)
     provider = Noctalia(ctx)
@@ -119,7 +123,8 @@ def test_long_paths_on_several_screens_come_back(shell):
 def test_a_screen_that_was_taken_away_does_not_block(shell):
     shell.answers["wallpaper-get DP-1"] = "/p/b.png"
     saved = shell.get(["wallpaper"])
-    shell.answers["wallpaper-set DP-1 /p/b.png"] = 'error: unknown output "DP-1"; known: eDP-1'
+    shell.answers["wallpaper-get DP-1"] = 'error: unknown output "DP-1"; known: eDP-1'
+    shell.answers["wallpaper-set DP-1 /p/b.png"] = "error: path does not exist or is not a regular file"  # its real words
     assert "DP-1 is not connected" in shell.set(saved)[0]
     assert "wallpaper-set eDP-1 /p/a.png" in shell.told
 
@@ -128,6 +133,35 @@ def test_a_screen_that_is_switched_off(shell):
     """niri lists it, Noctalia does not know it. That is not the same as a missing wallpaper."""
     shell.answers["wallpaper-get DP-1"] = 'error: unknown output "DP-1"; known: eDP-1'
     assert shell.get(["wallpaper"]) == {"wallpaper": "/p/a.png"}
+
+
+def test_a_picture_that_is_gone_is_no_missing_screen(shell):
+    shell.answers["wallpaper-set DP-1 /p/b.png"] = "error: path does not exist or is not a regular file"
+    with pytest.raises(OnigiriError, match="does not exist"):
+        shell.set({"wallpaper": '{"DP-1": "/p/b.png"}'})
+
+
+OLD, NEW = '{"": "/a", "DP-1": "/b", "eDP-1": "/a"}', "/theme"
+
+
+@pytest.mark.parametrize("before, now, after", [
+    ("/a", NEW, "/a"),
+    ("/a", "/mine", "/mine"),  # changed since, everywhere
+    ("/a", None, None),
+    (OLD, NEW, OLD),
+    ("/a", {"": NEW, "DP-1": "/b", "eDP-1": NEW}, {"": "/a", "DP-1": "/b", "eDP-1": "/a"}),  # DP-1 was plugged in since
+    ("/a", {"": NEW, "DP-1": "/a", "eDP-1": NEW}, "/a"),
+    (OLD, {"": NEW, "DP-1": NEW, "eDP-1": "/mine"}, {"": "/a", "DP-1": "/b", "eDP-1": "/mine"}),  # another picture on one
+    (OLD, {"": NEW, "eDP-1": "/mine"}, {"": "/a", "DP-1": "/b", "eDP-1": "/mine"}),  # DP-1 is gone, but not forgotten
+    (OLD, {"": "/x", "DP-1": "/y"}, {"": "/x", "DP-1": "/y"})])
+def test_the_wallpaper_without_us(shell, before, now, after):
+    now, after = (json.dumps(x) if isinstance(x, dict) else x for x in (now, after))
+    assert shell.theirs("wallpaper", now, ["/an earlier theme", NEW], before) == after
+
+
+def test_only_the_wallpaper_is_looked_at_per_screen(shell):
+    assert shell.theirs("mode", "light", ["light"], "dark") == "dark" and shell.theirs("mode", "auto", ["light"], "dark") == "auto"
+    assert shell.theirs("wallpaper", '{"": "/x"}', [None, "broken"], "/a") == '{"": "/x"}'
 
 
 def test_only_single_screens_have_a_picture(shell):
@@ -141,7 +175,8 @@ def test_only_single_screens_have_a_picture(shell):
     (GSettings, "org.gnome.desktop.interface cursor-size"), (FishVars, "tide_pwd_icon"), (Noctalia, "wallpaper"),
     (Noctalia, "scheme"), (Noctalia, "config:shell.launcher.width")])
 @pytest.mark.parametrize("answer", [
-    (124, "", "did not answer within 5 seconds"), (1, "", "error: noctalia is not running"), (1, "", "")])
+    (124, "", "did not answer within 5 seconds"), (1, "", "error: noctalia is not running"), (1, "", ""),
+    (1, "", "error: read() failed: Resource temporarily unavailable")])
 def test_no_answer_is_an_error(ctx, answers_with, provider, key, answer):
     answers_with(*answer)
     with pytest.raises(OnigiriError):
@@ -151,13 +186,23 @@ def test_no_answer_is_an_error(ctx, answers_with, provider, key, answer):
 def test_not_set(ctx, answers_with, installed):
     answers_with(1, "", "No such key “cursor-size”")
     assert GSettings(ctx).get(["org.gnome.desktop.interface cursor-size"]) == {"org.gnome.desktop.interface cursor-size": None}
-    answers_with(0, "error: path not found: shell.launcher.width")
-    assert Noctalia(ctx).get(["config:shell.launcher.width"]) == {"config:shell.launcher.width": None}
+    for code in (0, 1):
+        answers_with(code, "error: path not found: shell.launcher.width\n")
+        assert Noctalia(ctx).get(["config:shell.launcher.width"]) == {"config:shell.launcher.width": None}
     answers_with(1, "", "error: noctalia is not running")  # only a hint for the look of the bar, never stored
     assert Noctalia(ctx).get(["config:bar.order"]) == {"config:bar.order": None}
     installed()
     answers_with(127, "", "not found")
     assert Noctalia(ctx).get(["wallpaper"]) == {"wallpaper": None}
+
+
+@pytest.mark.parametrize("answer, words", [
+    ((1, "", "error: noctalia is not running"), "does not answer: error: noctalia is not running"),
+    ((137, "", ""), "does not answer: it said nothing"), ((1, "error: bad value"), "refused config-get: error: bad value")])
+def test_what_noctalia_said(ctx, answers_with, answer, words):
+    answers_with(*answer)
+    with pytest.raises(OnigiriError, match=words):
+        Noctalia(ctx).get(["config:shell.launcher.width"])
 
 
 def test_a_setting_that_did_not_stick(ctx, answers_with):
@@ -186,3 +231,11 @@ def test_gsettings_only_the_look(ctx):
     assert provider.valid_key("org.gnome.desktop.interface cursor-theme")
     assert not provider.valid_key("org.gnome.desktop.lockdown disable-lock-screen")
     assert not provider.valid_key("org.gnome.desktop.interface toolkit-accessibility")
+
+
+def test_a_program_in_the_background_holds_nobody_up():
+    """As a config.fish that starts one: it keeps the output open, and we would wait for its end."""
+    started = time.monotonic()
+    result = Runner().run(["sh", "-c", "sleep 5 & echo one; printf 'two\\r\\n' >&2; exit 3"], effect=False)
+    assert (result.code, result.out, result.err) == (3, "one\n", "two\n") and time.monotonic() - started < 3
+    assert Runner().run(["cat"], effect=False, input="käse").out == "käse"

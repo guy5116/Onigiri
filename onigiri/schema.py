@@ -25,9 +25,11 @@ from onigiri.errors import ThemeError
 
 # Letters of any script, digits, spaces and a few harmless marks. No quotes, backslashes, newlines, #, $, ;, {}, <>.
 _NAME = re.compile(r"[\w][\w .,+\-()&@:/]{0,119}\Z")
+# Control characters, line ends, signs that show the text behind them backwards, and halves of characters
+_UNSEEN = r"\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff"
 # One line of display text. Still no control characters, quotes, backslashes, braces or $.
-_LINE = re.compile(r"[^\x00-\x1f\x7f-\x9f\u2028\u2029\"'`\\{}$<>]{0,200}\Z")
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_LINE = re.compile(rf"""[^{_UNSEEN}"'`\\{{}}$<>]{{0,200}}\Z""")
+_CONTROL = re.compile(f"[{_UNSEEN}]")
 
 KINDS = ("color", "int", "float", "bool", "enum", "name", "line", "path", "list", "map")
 

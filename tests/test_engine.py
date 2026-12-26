@@ -1,6 +1,7 @@
 """The promises that matter most: all or nothing, exact undo, nobody else's edits lost."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -109,13 +110,13 @@ def test_write_failure_puts_everything_back(ctx, engine, theme, monkeypatch, nth
     engine._baseline(plan)
     real, count = fsio.atomic_write, 0
 
-    def flaky(path, data, mode=None):
+    def flaky(path, data, mode=None, **more):
         nonlocal count
         if path.is_relative_to(ctx.config):
             count += 1
             if count == nth:
                 raise OSError(28, "No space left on device")
-        return real(path, data, mode)
+        return real(path, data, mode, **more)
 
     monkeypatch.setattr(fsio, "atomic_write", flaky)
     with pytest.raises(ApplyError, match="put back"):
@@ -141,13 +142,13 @@ def test_power_cut(ctx, engine, theme, monkeypatch, after_writes):
     class Dead(BaseException):
         pass
 
-    def dying(path, data, mode=None):
+    def dying(path, data, mode=None, **more):
         nonlocal count
         if path.is_relative_to(ctx.config):
             if count == after_writes:
                 raise Dead
             count += 1
-        return real(path, data, mode)
+        return real(path, data, mode, **more)
 
     with monkeypatch.context() as patch:  # undo() would also take away the private home
         patch.setattr(fsio, "atomic_write", dying)
@@ -341,6 +342,58 @@ def test_their_later_choice_becomes_the_original(ctx, engine, fake, theme):
     assert values[SIZE] == "30"
     engine.eject()
     assert values[SIZE] == "64"
+
+
+@pytest.fixture
+def screens(ctx, fake, monkeypatch):
+    """The wallpaper: one picture before, the theme sets another. Afterwards the person changes something per screen."""
+    render, values = fake.render, ctx.providers["noctalia"].values
+    values["wallpaper"] = "/p/mine.png"
+
+    def with_wallpaper(theme, stage):
+        render(theme, stage)
+        stage.set_setting("noctalia", "wallpaper", f"/p/{theme.slug}.png")
+
+    monkeypatch.setattr(fake, "render", with_wallpaper)
+    monkeypatch.setattr(fake, "sources", lambda ctx: Sources([ctx.config / "fake"], [("noctalia", "wallpaper")]))
+    return values
+
+
+@pytest.mark.parametrize("back", ["undo", "eject"])
+def test_a_screen_that_was_plugged_in_since(ctx, engine, theme, screens, back):
+    """Its own picture is no reason to leave the theme's on all the others."""
+    engine.apply(engine.plan(theme))
+    if back == "eject":  # also after a second theme
+        engine.apply(engine.plan(replace(theme, slug="second", _cache={})))
+    ours = screens["wallpaper"]
+    screens["wallpaper"] = json.dumps({"": ours, "DP-1": ours, "DP-2": "/p/new.png"})
+    outcome = getattr(engine, back)()
+    assert json.loads(screens["wallpaper"]) == {"": "/p/mine.png", "DP-1": "/p/mine.png", "DP-2": "/p/new.png"}
+    assert not outcome.left and not engine.unfinished()
+
+
+def test_another_wallpaper_since_then_stays(ctx, engine, theme, screens):
+    engine.apply(engine.plan(theme))
+    screens["wallpaper"] = "/p/chosen later.png"
+    engine.undo()
+    assert screens["wallpaper"] == "/p/chosen later.png"
+
+
+def test_an_app_that_was_left_out_because_it_does_not_run(ctx, engine, fake, theme, monkeypatch):
+    monkeypatch.setattr(fake, "detect", lambda ctx: "Fake is not running")
+    assert not engine.plan(theme).notes
+    monkeypatch.setattr(fake, "missed", lambda ctx: "Start it, then apply again")
+    assert engine.plan(theme).notes == ["Start it, then apply again"]
+    assert not engine.plan(theme, only=["fake"]).notes and not engine.plan(theme, skip=["fake"]).notes
+
+
+def test_no_answer_before_the_first_change(ctx, engine, theme):
+    before, plan = tree(ctx), engine.plan(theme)
+    ctx.providers["gsettings"].silent = True
+    with pytest.raises(ApplyError, match="does not answer. Nothing was changed"):
+        engine.apply(plan)
+    ctx.providers["gsettings"].silent = False
+    assert tree(ctx) == before and not engine.interrupted() and not engine.state()["history"]
 
 
 def test_only_the_chosen_targets_give_back(ctx, engine, fake, theme, quiet, monkeypatch):

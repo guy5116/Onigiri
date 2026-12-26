@@ -852,7 +852,8 @@ def themes(d):
     d.press("Rename", d.dialog)
     yield lambda: library.load(slug).name == "Plain" and window.editor.theme.name == "Plain" and d.idle()
 
-    binds = {"Mod+Shift+T": 'spawn "rm" "-rf"', "Mod+G": "toggle-overview"}
+    long = 'spawn-sh "kitty' + " " * 900 + "x" * 1500 + '; the end"'
+    binds = {"Mod+Shift+T": 'spawn "rm" "-rf"', "Mod+G": "toggle-overview", "Mod+Shift+L": long, "Mod+Shift+S": "suspend"}
     evil = library.load("shio").with_values({"keys.binds": binds})
     file = d.home / "evil.toml"
     file.write_text(dump(evil).replace('name = "Shio"',
@@ -860,11 +861,13 @@ def themes(d):
     window.page.import_file(file)
     yield lambda: d.dialog and d.idle() and "Hotkeys that start programs" in d.texts(d.dialog)
     text = d.texts(d.dialog)
-    assert "Me & <b>you</b>" in text and 'spawn "rm" "-rf"' in text and "1 hotkey" in text and "Left out" in text, text
+    assert "Me & <b>you</b>" in text and 'spawn "rm" "-rf"' in text and "2 hotkeys" in text and "Left out" in text, text
+    assert "kitty [900 spaces] xxx" in text and '; the end"' in text, "a command is shown whole"
+    assert "Look twice" in text and "suspends the computer" in text, text
     next(w for w in d.widgets(d.dialog) if type(w).__name__ == "EntryRow").set_text("Shared")
     d.press("Import", d.dialog)
     yield lambda: d.closed() and d.idle() and window.editor.theme.name == "Shared"
-    assert window.editor.get("keys.binds") == {"Mod+G": "toggle-overview"}
+    assert window.editor.get("keys.binds") == {"Mod+G": "toggle-overview", "Mod+Shift+S": "suspend"}
     share.export_theme(d.ctx, window.editor.theme.slug, d.home / "out.onigiri")
 
     from onigiri.gui.pages.themes import FromPicture
@@ -1063,7 +1066,8 @@ def backups(d):
     yield lambda: d.idle() and d.dialog.button.is_sensitive()
     d.press("Restore", d.dialog)
     yield d.shows("Restore this backup?")
-    assert "can start programs: look.kdl. Restore it only if you trust whoever made it." in d.texts(d.dialog)
+    text = f"can overwrite others or start programs: {look.parent.name}/look.kdl. Restore it only if you trust whoever made it."
+    assert text in d.texts(d.dialog)
     d.dialog.close()
     yield lambda: d.button("Restore", d.dialog)
     d.dialog.close()

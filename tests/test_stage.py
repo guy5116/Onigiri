@@ -1,5 +1,7 @@
 """What people see of a change, and the marked lines."""
 
+import itertools
+
 import pytest
 
 from onigiri.stage import FileChange, Stage, visible
@@ -70,3 +72,30 @@ def test_settings_are_asked_once(ctx, monkeypatch):
     assert child.get_setting("gsettings", key) is None
     child.set_setting("gsettings", key, "30")
     assert child.setting_changes()[0].after == "30" and sum(map(bool, asked)) == 1
+
+
+@pytest.mark.parametrize("text", [None, b"", b"\n", b"mine", b"mine\n", b"mine\r\n", b"\nmine\n\n", b"\xef\xbb\xbfmine"])
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_blocks_leave_nothing_behind(ctx, text, order):
+    """Several of them in one file, taken out in any order. An empty file is still there, and one that we made is not."""
+    path = ctx.config / "shared.ini"
+    for places in itertools.product(("start", "end"), repeat=3):
+        path.unlink(missing_ok=True)
+        if text is not None:
+            path.write_bytes(text)
+        stage = Stage(ctx)
+        for i in range(3):
+            stage.set_block(path, f"b{i}", f"line {i}", comment="#", at=places[i])
+        for i in order:
+            assert stage.remove_block(path, f"b{i}")
+        assert stage.read_bytes(path) == text, places
+
+
+def test_blocks_after_an_editor_has_changed_the_line_ends(ctx):
+    path = ctx.config / "x.conf"
+    path.write_bytes(b"mine\r\n")
+    stage = Stage(ctx)
+    stage.set_block(path, "x", "include", comment="#")
+    stage.write(path, stage.read_bytes(path).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    stage.remove_block(path, "x")
+    assert stage.read_bytes(path) == b"mine\r\n"

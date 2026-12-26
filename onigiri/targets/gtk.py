@@ -217,6 +217,11 @@ class Gtk(Target):
                                      "not get to the new colours", "Close it, then apply again.", fatal=False))
         return found
 
+    def reload(self, ctx: Ctx, files: Sequence[FileChange], settings: Sequence[SettingChange]) -> list[str]:
+        """The file manager outlives its last window for a while. Opened again too soon, it is still the old one."""
+        return ["Files goes on for about ten seconds after you close it, with the old colours. To end it at once: nautilus -q"
+                ] if ctx.has("nautilus") else []
+
     def eject(self, stage: Stage) -> None:
         for version in VERSIONS:
             stage.remove_block(self._css(stage.ctx, version), "colours")

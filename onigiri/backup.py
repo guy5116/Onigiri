@@ -40,6 +40,7 @@ MAX_FILES = 20000
 MAX_MANIFEST = 8 * 1024 * 1024  # of an imported backup; enough for MAX_FILES, and JSON takes 25 times as much memory
 KEEP_AUTO = 40
 KINDS = ("manual", "auto", "imported")
+ROOTS = ("config", "data", "state", "home")
 # Not worth copying, and not worth a word
 EXCLUDE = (".git", "__pycache__", "*.pyc", "node_modules", "*.log", "*.lock", "*.sock", "*".join(fsio.TEMPORARY))
 # Names that usually mean a password, a key or a history. The word has to be the last one in front of an ending that can hold
@@ -53,7 +54,8 @@ _HISTORY = re.compile(r".*history(\.(txt|jsonl?|db|sqlite3?|bak|old))?")
 # What only says how something looks. Everything else in a config folder can start programs: shells, niri, kitty, Lua...
 _LOOKS = (".css", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".jxl", ".gif", ".svg", ".ttf", ".otf",
           ".theme", ".tmtheme", ".txt", ".md")
-_LOOK_FOLDERS = ("btop/", "cava/", "swaylock/", "noctalia/palettes/")
+# Not swaylock/ (swaylock-effects loads the program in effect-custom) and not cava/ (raw_target writes over any file)
+_LOOK_FOLDERS = ("btop/", "noctalia/palettes/")
 _ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -140,7 +142,7 @@ class Backups:
 
     # ---- names of places
     def _roots(self) -> dict[str, Path]:
-        return {"config": self.ctx.config, "data": self.ctx.data, "state": self.ctx.state, "home": self.ctx.home}
+        return dict(zip(ROOTS, (self.ctx.config, self.ctx.data, self.ctx.state, self.ctx.home)))
 
     def _split(self, path: Path) -> tuple[str, str]:
         for name, root in self._roots().items():
@@ -148,19 +150,27 @@ class Backups:
                 return name, path.relative_to(root).as_posix()
         raise BackupError(f"{path} is outside your home folder and is not backed up")
 
+    @staticmethod
+    def _check(entry: Entry) -> None:
+        """Without making a Path: a list of backups has tens of thousands of these."""
+        path = entry.path
+        if entry.root not in ROOTS or not path or path[0] == "/" or ".." in path and ".." in path.split("/") or "\0" in path:
+            raise BackupError(f"the backup names a place it must not: {entry.root}/{path!r}")
+        if not path.isascii():
+            try:
+                os.fsencode(path)
+            except UnicodeEncodeError:
+                raise BackupError(f"the backup holds a name that no file can have: {path!r}") from None
+        if entry.sha256 is not None and not _SHA.match(entry.sha256):
+            raise BackupError("the backup is damaged (bad checksum)")
+
     def path_of(self, entry: Entry) -> Path:
-        pure = PurePosixPath(entry.path)
-        if entry.root not in self._roots() or not entry.path or pure.is_absolute() or ".." in pure.parts or "\0" in entry.path:
-            raise BackupError(f"the backup names a place it must not: {entry.root}/{entry.path!r}")
-        try:
-            os.fsencode(entry.path)
-        except UnicodeEncodeError:
-            raise BackupError(f"the backup holds a name that no file can have: {entry.path!r}") from None
-        return self._roots()[entry.root] / pure
+        self._check(entry)
+        return self._roots()[entry.root] / PurePosixPath(entry.path)
 
     @staticmethod
     def can_run(entry: Entry) -> bool:
-        """Is this file a program, or a config that can start some? If in doubt, yes."""
+        """Is this file a program, or a config that can start some or write over your files? If in doubt, yes."""
         looks = entry.path.lower().endswith(_LOOKS) or entry.root == "config" and entry.path.startswith(_LOOK_FOLDERS)
         return bool(entry.mode & 0o111) or not looks
 
@@ -368,9 +378,7 @@ class Backups:
         if not _ID.match(backup.id) or len(entries) > MAX_FILES or not 0 <= backup.created < 1e11:
             raise BackupError("the backup's list of contents is damaged")
         for entry in entries:
-            self.path_of(entry)
-            if entry.sha256 is not None:
-                self._object(entry.sha256)
+            self._check(entry)
         return backup
 
     def load(self, backup_id: str) -> Backup:
@@ -444,7 +452,7 @@ class Backups:
         """No code from somebody else. Settings that we do not know are never set, whoever they are from."""
         for provider, key, value in settings:
             source = self.ctx.providers.get(provider)
-            if backup.kind == "imported" and source and source.valid_key(key) and not source.harmless(key, value):
+            if backup.kind == "imported" and source and source.valid_key(key) and not source.fit_for_import(key, value):
                 raise BackupError(f"the backup puts code or nonsense into the setting {key}", "Do not use it.")
 
     # ---- tidying up. Never beside a running change, whose backup has contents but no list yet
@@ -469,11 +477,12 @@ class Backups:
     def thin_out(self, keep_auto: int, protect: Iterable[str] = ()) -> int:
         """prune, for a caller who holds the lock."""
         protected = {*self._needed(), *protect}
-        gone = [b.id for b in [b for b in self.list() if b.kind == "auto"][max(0, keep_auto):] if b.id not in protected]
+        made = self.list()
+        gone = [b.id for b in [b for b in made if b.kind == "auto"][max(0, keep_auto):] if b.id not in protected]
         for backup_id in gone:
             shutil.rmtree(self.dir / backup_id)
         if gone:
-            self._collect_garbage()
+            self._collect_garbage(made)
         return len(gone)
 
     def _half_made(self) -> list[str]:
@@ -484,13 +493,16 @@ class Backups:
         for backup_id in self._half_made():
             shutil.rmtree(self.dir / backup_id)
 
-    def _collect_garbage(self) -> None:
-        """Drop contents that no backup uses. If any list is unreadable, keep everything: better safe than tidy."""
+    def _collect_garbage(self, known: Iterable[Backup] = ()) -> None:
+        """Drop contents that no backup uses. If any list is unreadable, keep everything: better safe than tidy.
+
+        known: what was read just now, so that it is not read again.
+        """
         self._drop_half_made()
-        used: set[str] = set()
+        used, loaded = set(), {backup.id: backup for backup in known}
         for backup_id in self._ids():
             try:
-                used |= {e.sha256 for e in self.load(backup_id).entries if e.sha256}
+                used |= {e.sha256 for e in (loaded.get(backup_id) or self.load(backup_id)).entries if e.sha256}
             except OnigiriError:
                 return
         for path in self.objects.glob("??/*"):
@@ -502,7 +514,7 @@ class Backups:
         backup = self.load(backup_id)
         if destination.is_dir():
             destination = destination / f"onigiri-backup-{backup.id}.tar.gz"
-        if destination.is_file() and not tarfile.is_tarfile(destination):
+        if os.path.lexists(destination) and not self._is_export(destination):
             raise BackupError(f"{self.ctx.tilde(destination)} exists and is not a backup", "Choose another name with --to.")
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -516,6 +528,17 @@ class Backups:
                 add(f"objects/{sha}", self.content(Entry("home", sha, sha)) or b"")
         fsio.atomic_write(destination, buffer.getvalue(), 0o600)
         return destination
+
+    @staticmethod
+    def _is_export(path: Path) -> bool:
+        """Not just any archive: people have others of the same kind."""
+        try:
+            with tarfile.open(path, "r|gz", tarinfo=_Plain) as tar:
+                first = tar.next()
+                handle = tar.extractfile(first) if first and first.name == "manifest.json" else None
+                return bool(handle) and b'"onigiri"' in handle.read(200)
+        except (tarfile.TarError, OSError, EOFError, ValueError):
+            return False
 
     def import_(self, source: Path) -> Backup:
         """Take in an exported backup. Only plain, named, size-checked members are read; nothing is ever 'extracted'."""

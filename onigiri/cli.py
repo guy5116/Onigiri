@@ -342,7 +342,7 @@ def cmd_reset(ctx: Ctx, args: argparse.Namespace) -> int:
 
 
 def cmd_export(ctx: Ctx, args: argparse.Namespace) -> int:
-    from onigiri import share
+    from onigiri import keys, share
 
     made = share.export_theme(ctx, current_slug(ctx, args.theme), Path(args.to).expanduser())
     say(visible(str(made)))
@@ -350,29 +350,28 @@ def cmd_export(ctx: Ctx, args: argparse.Namespace) -> int:
     if commands:
         note(out.warn("Its hotkeys start these programs. Make sure that no password, token or name is in there:"))
         for combo, action in commands.items():
-            note(f"  {visible(combo):<24} {visible(action)}")
+            note(f"  {visible(combo):<24} {keys.readable(action)}")
     return 0
 
 
 def cmd_import(ctx: Ctx, args: argparse.Namespace) -> int:
-    from onigiri import share
+    from onigiri import keys, share
 
     source = Path(args.file).expanduser()
     incoming = share.inspect_theme(ctx, source)
+    others = incoming.theme.get("keys.binds") or {}
+    if others:  # first, because what matters more must not scroll out of sight
+        note(f"This theme changes {count(len(others), 'hotkey')}:")
+        for combo, action in others.items():
+            note(f"  {visible(combo):<24} {keys.readable(action)}")
+    for text in (*incoming.theme.warnings, *incoming.care):
+        note(out.warn(f"! {clean(text)}"))
     if incoming.commands:
-        note(out.warn(f"This theme has {len(incoming.commands)} hotkeys that start programs:"))
+        note(out.warn(f"This theme has {count(len(incoming.commands), 'hotkey')} to start programs with, and they could start anything:"))
         for combo, action in incoming.commands.items():
-            note(f"  {visible(combo):<24} {visible(action)}")
+            note(f"  {visible(combo):<24} {keys.readable(action)}")
         note("They are kept, as you asked." if args.allow_commands else
              "They are left out. If you trust whoever made it: --allow-commands")
-    binds = incoming.theme.get("keys.binds") or {}
-    others = {combo: action for combo, action in binds.items() if combo not in incoming.commands}
-    if others:
-        note(f"It also changes {len(others)} other hotkeys:")
-        for combo, action in others.items():
-            note(f"  {visible(combo):<24} {visible(action)}")
-    for warning in incoming.theme.warnings:
-        note(out.warn(f"! {clean(warning)}"))
     theme = share.import_theme(ctx, incoming, allow_commands=args.allow_commands, name=args.name)
     say(f"Imported {out.bold(theme.slug)}. See it with: onigiri apply {theme.slug} --dry-run")
     return 0
@@ -548,7 +547,11 @@ def cmd_keys(ctx: Ctx, args: argparse.Namespace) -> int:
         say(f"{args.combo} is back to what your niri config says")
     if slug:
         args.only, args.skip, args.dry_run, args.short = "niri", None, False, False
-        return _apply(ctx, library(ctx).load(slug), args)
+        try:
+            return _apply(ctx, library(ctx).load(slug), args)
+        except OnigiriError as error:
+            error.hint = f"{error.hint} The hotkey itself is saved, and takes effect with the next `onigiri apply`.".strip()
+            raise
     say(out.dim("It takes effect with the next `onigiri apply <theme>`."))
     return 0
 
@@ -620,14 +623,17 @@ def _warn_about_programs(ctx: Ctx, store: Backups, backup: Backup, paths: Iterab
         return
     able = {store.path_of(entry) for entry in backup.held if store.can_run(entry)} & set(paths)
     if able:
-        note(out.warn(f"! This backup was imported, and {len(able)} of these files can start programs. "
+        note(out.warn(f"! This backup was imported, and {len(able)} of these files can start programs or overwrite others. "
                       "Restore it only if you trust whoever made it. They are:"))
         for folder, group in itertools.groupby(sorted(able, key=lambda path: (path.parent, path.name)), lambda path: path.parent):
             note(f"  {place(ctx, folder)}: {', '.join(place(ctx, path.name) for path in group)}")
+    else:
+        note(out.warn("! This backup was imported. Look at what it changes before you restore it."))
 
 
 def _restore(ctx: Ctx, work: Engine, backup: Backup, args: argparse.Namespace) -> int:
     only = names(args.only)
+    say(f"Backup {out.bold(backup.id)} of {when(backup.created)}{f', {clean(backup.note)}' if backup.note else ''}")
     back = work.restore(backup.id, only)
     for change in back.files:
         say(out.diff(change.diff(ctx)) if args.action == "diff" else f"  {change.kind:<7} {place(ctx, change.path)}")

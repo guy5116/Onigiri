@@ -186,6 +186,12 @@ class Noctalia(Target):
             return "Noctalia is not installed"
         return None if ctx.providers["noctalia"].available() else "Noctalia is not running"
 
+    def missed(self, ctx: Ctx) -> str:
+        if not ctx.has("noctalia") or not (ctx.state / "noctalia/settings.toml").exists():  # installed, but never used
+            return ""
+        return ("Noctalia is not running, so its bar, launcher, notifications and wallpaper keep their look. When it runs again: "
+                "onigiri apply")
+
     # ---- the wanted result
     def _set(self, stage: Stage, path: str, value: Any) -> None:
         """Noctalia prints 0.88 as 0.8799999952316284, so what counts is the meaning, not the text."""

@@ -97,6 +97,8 @@ class Before:
     Kept in ~/.config/onigiri/before/<target>.json, as the text that was in the file. None: it was not set.
     """
 
+    _WORD = re.compile(r""""(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"'{}\[\],;=#]+""")
+
     def __init__(self, stage: Stage, target: str):
         self.stage = stage
         self.path = self.file(stage.ctx, target)
@@ -110,6 +112,12 @@ class Before:
     @staticmethod
     def file(ctx: Ctx, target: str) -> Path:
         return ctx.own_config / "before" / f"{target}.json"
+
+    def word(self, key: str) -> str | None:
+        """A value that is one text in quotes, or one plain word. This file may come from an imported backup, and anything
+        else would put lines of somebody else's into the config."""
+        value = self.values.get(key)
+        return value if value and self._WORD.fullmatch(value) else None
 
     def save(self) -> None:
         self.stage.write(self.path, json.dumps(self.values, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
@@ -258,7 +266,7 @@ class NamedTheme(App):
         text = stage.read(folder / self.config) or ""
         before, match = Before(stage, self.id), self.line.search(text)
         if match and "onigiri" == match[1].strip('"'):
-            old = before.values.get("theme")
+            old = before.word("theme")
             if old is None:
                 start, end = text.rfind("\n", 0, match.start()) + 1, text.find("\n", match.end())
                 text = text[:start] + (text[end + 1:] if end >= 0 else "")
@@ -483,7 +491,7 @@ class Yazi(App):
             span = self._table(text)
             match = self._line(key).search(text, *span) if span else None
             if match and match[1].strip("\"'") == "onigiri":
-                old = before.values.get(key)
+                old = before.word(key)
                 text = (text[:match.start()] + text[match.end():] if old is None
                         else text[:match.start(1)] + old + text[match.end(1):])
         if text:
@@ -661,7 +669,7 @@ class Micro(App):
         text = stage.read(settings) or ""
         try:
             if text.strip() and (json_get(text, "colorscheme") or "").strip("\"'") == "onigiri":
-                text = json_set(text, "colorscheme", before.values.get("colorscheme"))
+                text = json_set(text, "colorscheme", before.word("colorscheme"))
                 write_or_delete(stage, settings, text if json_members(text) else "")
         except ValueError:
             stage.notes.append(f"{stage.ctx.tilde(settings)} is damaged and was left as it is.")

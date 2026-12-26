@@ -54,6 +54,10 @@ class Target:
         """None if this target can be themed here, else the reason why not ("kitty is not installed")."""
         raise NotImplementedError
 
+    def missed(self, ctx: Ctx) -> str:
+        """If `detect` refuses although the person uses the app, because it is not running, say: what they should know."""
+        return ""
+
     def render(self, theme: Theme, stage: Stage) -> None:
         """Put the wanted result on the stage. Raise TargetError if the person's config cannot be handled."""
         raise NotImplementedError

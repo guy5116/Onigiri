@@ -273,3 +273,14 @@ def test_apps_that_noctalia_colours_are_left_to_it(ctx, installed, kind, app):
     assert "Noctalia" in other.detect(ctx)
     settings.write_text(f'[theme.templates]\n{kind}_ids = ["{app}"]\nenable_{kind}_templates = false\n')
     assert other.detect(ctx) is None
+
+
+def test_it_is_missed_if_it_is_used_but_does_not_run(ctx, target, installed):
+    installed("noctalia")
+    ctx.providers["noctalia"].silent = True
+    assert target.detect(ctx) == "Noctalia is not running" and not target.missed(ctx)  # installed, never started
+    (ctx.state / "noctalia").mkdir(parents=True)
+    (ctx.state / "noctalia/settings.toml").touch()
+    assert "onigiri apply" in target.missed(ctx)
+    installed()
+    assert not target.missed(ctx)

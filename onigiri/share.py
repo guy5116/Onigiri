@@ -11,7 +11,8 @@ in there. A file from the internet is treated as hostile until shown otherwise:
     wallpaper program, the bar and the lock screen, each with a decoder of its own. They get to see our file, not theirs.
   * Hotkeys that start programs are taken out unless you ask for them, because a hotkey is the one setting that runs code.
 
-Exporting is careful the other way round: no paths, no photo metadata, nothing that mentions your home folder.
+Exporting is careful the other way round: no paths, no photo metadata, nothing that mentions your home folder or your user name,
+except for the names that you gave the theme and yourself as its author.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from onigiri import fsio, images, schema
+from onigiri import color, fsio, images, schema
 from onigiri.ctx import Ctx
 from onigiri.errors import ThemeError
 from onigiri.theme import MAX_THEME, Library, Theme, dump, parse, slugify
@@ -47,17 +48,25 @@ class Incoming:
     commands: dict[str, str]  # the hotkeys that were taken out, combo -> action
     wallpaper: bytes | None = None  # a clean copy, not the bytes from the file
     wallpaper_name: str = ""  # "wallpaper.jpg"
+    care: tuple[str, ...] = ()  # what one would want to know before using it: text that cannot be read, hotkeys that are gone
 
 
 # ---- giving
+def _personal(text: str, home: str) -> bool:
+    """Does it mention your home folder or your user name? /run/media/alice, ssh alice@work, -l alice"""
+    return home in text or bool(re.search(rf"(?<![\w-]){re.escape(Path(home).name)}(?![\w-])", text, re.I))
+
+
 def _without_personal(values: dict[str, Any], home: str) -> dict[str, Any]:
     """Paths mean nothing on another machine, and those in a home folder give away your user name."""
-    user = re.compile(rf"(?<![\w-]){re.escape(Path(home).name)}(?![\w-])", re.I)  # /run/media/alice, ssh alice@work, -l alice
     kept = {}
     for key, value in values.items():
-        if key == "keys.binds":
-            value = {combo: action for combo, action in value.items() if home not in action and not user.search(action)}
-        if value != {} and schema.field(key).kind != "path" and (key == "keys.binds" or home not in str(value)):
+        kind = schema.field(key).kind
+        if kind == "map":
+            value = {combo: action for combo, action in value.items() if not _personal(action, home)}
+        elif kind == "list":
+            value = [text for text in value if not _personal(text, home)]
+        if kind != "path" and value not in ({}, []) and not (kind in ("line", "name") and _personal(value, home)):
             kept[key] = value
     return kept
 
@@ -85,7 +94,8 @@ def export_theme(ctx: Ctx, slug: str, destination: Path) -> Path:
         name = f"wallpaper.{ending}"
         values["wallpaper.path"] = name
         members[name] = data
-    text = dump(replace(theme, values=values, _cache={}))
+    about = "" if _personal(theme.description, str(ctx.home)) else theme.description
+    text = dump(replace(theme, values=values, description=about, _cache={}))
     packed = _pack({THEME: text.encode(), **members})
     if len(packed) > MAX_SHARED:
         raise ThemeError(f"{slug} would be larger than {MAX_SHARED >> 20} MB", "Use a smaller wallpaper.")
@@ -153,6 +163,8 @@ def _sort_binds(binds: dict[str, str]) -> tuple[dict[str, str], dict[str, str], 
         return harmless, commands, broken
     from onigiri import keys
 
+    if len(binds) > keys.MAX_BINDS:  # it could never be applied, and nobody could look through them
+        raise ThemeError(f"this theme has {len(binds)} hotkeys, and {keys.MAX_BINDS} are the most there can be")
     for combo, action in binds.items():
         try:  # first make sure that it is one single action; only then does its name say what it does
             combo, action = keys.check_combo(combo), keys.check_action(action)
@@ -163,6 +175,17 @@ def _sort_binds(binds: dict[str, str]) -> tuple[dict[str, str], dict[str, str], 
             action = "quit"  # niri asks before it ends the session, unless the theme says skip-confirmation=true
         (commands if keys.runs_command(action) else harmless)[combo] = action
     return harmless, commands, broken
+
+
+def _care(theme: Theme) -> tuple[str, ...]:
+    """What would make it hard to go back once the theme is in use, and does not show in a list of settings."""
+    from onigiri import keys
+
+    pale = [where for where, text, ground in (("in windows", "colors.text", "colors.background"),
+                                              ("in the terminal", "terminal.foreground", "terminal.background"))
+            if color.contrast(theme[text], theme[ground]) < 2.5]
+    found = [f"text {' and '.join(pale)} can hardly be read in these colours"] if pale else []
+    return (*found, *keys.upsetting(theme.get("keys.binds") or {}))
 
 
 def inspect_theme(ctx: Ctx, source: Path) -> Incoming:
@@ -202,7 +225,7 @@ def inspect_theme(ctx: Ctx, source: Path) -> Incoming:
     title = _tidy(theme.name, 60) or theme.slug
     theme = replace(theme, slug=_suggest_slug(title, source.stem), name=title, author=_tidy(theme.author, 60), values=values,
                     description=_tidy(theme.description, 200), warnings=tuple(warnings), _cache={})
-    return Incoming(theme, commands, wallpaper, name)
+    return Incoming(theme, commands, wallpaper, name, _care(theme))
 
 
 def import_theme(ctx: Ctx, source: Path | Incoming, *, allow_commands: bool = False, name: str | None = None) -> Theme:

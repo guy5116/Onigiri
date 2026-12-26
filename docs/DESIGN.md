@@ -54,7 +54,8 @@ A `Provider` reads and sets values that are not files. The engine relies on this
 - `get` answers None for a value that is not set, and raises `OnigiriError` if the program gives no answer. The two must never be
   mixed up: taking silence for "not set" would delete somebody's setting on the way back.
 - `installed` means that the program is there, `available` that it answers now.
-- `set` does all or raises, and returns remarks for the person. `harmless` says whether a value from an imported backup may be set.
+- `set` does all or raises, and returns remarks for the person. `harmless` says whether a value may be set at all, and `fit_for_import`
+  whether it may come from an imported backup.
 
 ### engine.py and backup.py
 
@@ -71,6 +72,19 @@ in the configs.
 | `history` | the steps that undo can take back: the backup from before, checksums of the files after, the settings it set |
 | `originals` | per setting: the value from before Onigiri, and the values that Onigiri has set |
 | `baseline`, `last_change` | the backup from before Onigiri, and the one of the last change |
+| `format` | raise `engine.FORMAT` if an older Onigiri would damage the file. It refuses to change anything then |
+
+What is easy to get wrong:
+
+- A link to nowhere is not "no file": the drive may only be unplugged. `fsio.read_bytes` and `real_target` raise `fsio.Away`, so
+  nothing is created there, no backup says "did not exist", and undo and eject wait. Only a dangling link that is the file itself
+  reads as None; ask `fsio.away` where that matters.
+- Replace a person's file with `atomic_write(..., expected=what it held)`. It looks again right before the rename, because
+  writing to a slow disk takes long enough for an editor to save.
+- A plan is only good until the next change (`Plan.seen`).
+- Some files turn out to be out of reach only when they are replaced (something mounted on them, `chattr +a`). Undo, restore and
+  eject then start again without them, see `Engine._as_far_as_possible`.
+- `Stage.set_block` leaves a blank line before a block unless there was no file. `remove_block` tells from it what was there.
 
 Backups leave out `backup.EXCLUDE` (caches and the like) and every name that `backup.secret` takes for passwords, keys, tokens or a
 history. Your own backups may go back to wherever they came from. Those from elsewhere are only written to places that a target
@@ -130,7 +144,8 @@ def check_image(path: Path) -> tuple[int, int]                       # size, or 
 
 ```python
 def export_theme(ctx, slug: str, destination: Path) -> Path          # <slug>.onigiri, a zip: theme.toml + wallpaper
-def inspect_theme(ctx, source: Path) -> Incoming     # .theme (with .warnings), .commands (hotkeys that run programs), .wallpaper
+def inspect_theme(ctx, source: Path) -> Incoming     # .theme (with .warnings), .commands (hotkeys that run programs), .wallpaper,
+                                                     # .care (what to know first: unreadable text, hotkeys that are gone)
 def import_theme(ctx, source: Path | Incoming, *, allow_commands=False, name: str | None = None) -> Theme
 ```
 

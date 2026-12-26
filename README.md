@@ -10,13 +10,13 @@ One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited 
 
 | | Part | Where it stands |
 | --- | --- | --- |
-| ✅ | Engine: preview, apply, undo, backups at any time | works in tests |
-| ✅ | Terminal commands | work in tests |
+| ✅ | Engine: preview, apply, undo, backups at any time | works on a real niri desktop in a virtual machine |
+| ✅ | Terminal commands | work there too |
 | ✅ | Window: themes, colours, hotkeys, boot, backups | built, see the pictures |
 | ✅ | 13 themes, about 40 programs | done |
-| ✅ | Repairs after the first review: engine, themes, window | done, about 2400 tests |
+| ✅ | Repairs after two reviews: engine, themes, window, imports | done, about 2650 tests |
 | 🔧 | Boot menu and splash | installs, starts and goes back in a virtual machine. What the last checks found is repaired and is being checked once more. **Do not install this part yet** |
-| ⬜ | First try on a real desktop and a real start | not begun |
+| ⬜ | First try on a real computer | not begun |
 
 Want to look? `dev/sandbox gui` opens the window on a throwaway copy of your settings.
 
@@ -107,7 +107,8 @@ so look through a backup before you give it to somebody.
 - **All or nothing.** If one file cannot be written, all of them go back. After a crash or a power cut, `onigiri recover` finishes
   the job.
 - **Undo is exact**, byte for byte, and it will not throw away what you edited since. If a program does not answer, undo says what
-  is left, and running it again does the rest.
+  is left, and running it again does the rest. Two harmless things stay: empty folders, and defaults that Noctalia and GTK have
+  written out in their own settings by then.
 - **Your files stay yours.** Onigiri writes files of its own and adds one marked include to yours. `onigiri eject` removes all of it.
 - **Themes are data.** A theme from the internet cannot run commands or add lines to your configs. If it has hotkeys that start
   programs, they are shown and left out unless you allow them.
@@ -142,7 +143,8 @@ onigiri export evening            # evening.onigiri, with its wallpaper
 onigiri import evening.onigiri
 ```
 
-Paths, your user name and the picture's metadata are left out.
+Paths, texts with your user name and the picture's metadata are left out. The names of the theme and of its author stay as you
+wrote them.
 
 ## Try things without risk
 

@@ -316,8 +316,9 @@ class Look(Adw.Dialog):
                 self.close()
 
         care = self._programs(files)
+        about = care or ("This backup was imported. Look at what it changes first.\n\n" if self.backup.kind == "imported" else "")
         dialogs.ask(self.window, "Restore this backup?",
-                    f"{care}This changes {amount(files, settings)}. How things are now is backed up first, so you can undo it.",
+                    f"{about}This changes {amount(files, settings)}. How things are now is backed up first, so you can undo it.",
                     [("restore", "Restore", "destructive" if care else "suggested")], answered, careful=bool(care))
 
     def _programs(self, files: Sequence[FileChange]) -> str:
@@ -326,11 +327,11 @@ class Look(Adw.Dialog):
             return ""
         store, wanted = self.window.engine.backups, {change.path for change in files}
         able = [store.path_of(entry) for entry in self.backup.held if store.can_run(entry)]
-        names = [dialogs.clean(path.name, 40) for path in able if path in wanted]
+        names = [dialogs.clean(f"{path.parent.name[-30:]}/{path.name}", 70) for path in able if path in wanted]  # not just "config"
         if not names:
             return ""
         more = f" and {len(names) - 3} more" if len(names) > 3 else ""
-        return (f"This backup was imported, and some of its files can start programs: {', '.join(names[:3])}{more}. "
+        return (f"This backup was imported, and some of its files can overwrite others or start programs: {', '.join(names[:3])}{more}. "
                 "Restore it only if you trust whoever made it.\n\n")
 
     def export(self) -> None:

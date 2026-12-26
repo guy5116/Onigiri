@@ -652,11 +652,6 @@ _TIDE_COLORS = ("os_bg_color", "os_color", "pwd_bg_color", "pwd_color_anchors", 
                 "prompt_color_separator_same_color")
 
 
-# Tide puts these into code that it evaluates, inside quotes (_tide_pwd.fish and fish_prompt.fish)
-_PASTED = {"prompt_icon_connection", "pwd_icon", "pwd_icon_home"}
-_CODE = "\"'\\$()" + "".join(map(chr, (*range(32), 127)))
-
-
 class Tide(Target):
     id = "tide"
     name = "Tide"
@@ -704,10 +699,7 @@ class Tide(Target):
 
         def fine(name: str, value: object) -> bool:
             """This file may come from an imported backup, and what is in it goes back into Tide's variables."""
-            if value is None:
-                return True
-            risky = _CODE if name in _PASTED else "\0"
-            return isinstance(value, list) and all(isinstance(v, str) and not set(risky) & set(v) for v in value)
+            return stage.ctx.providers["fish"].harmless(f"tide_{name}", None if value is None else json.dumps(value))
 
         return {name: entry for name, entry in (data.items() if isinstance(data, dict) else ())
                 if name in known and isinstance(entry, dict) and fine(name, entry.get("before"))

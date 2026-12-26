@@ -407,6 +407,8 @@ class Import(Sheet):
         self.box.append(dialogs.group("About", "This is what the file says about itself. Nobody has checked it.", *about))
         if theme.warnings:
             self.box.append(dialogs.group("Left out", "", *(self._line(dialogs.sentence(text)) for text in theme.warnings)))
+        if incoming.care:
+            self.box.append(dialogs.group("Look twice", "", *(self._line(dialogs.sentence(text)) for text in incoming.care)))
         if incoming.commands:
             self.box.append(self._commands(incoming.commands))
         binds = theme.get("keys.binds") or {}
@@ -424,7 +426,8 @@ class Import(Sheet):
         rows: list[Gtk.Widget] = [dialogs.row("Keep them", "Only if you trust whoever made this theme", self._allow,
                                               activate=self._allow)]
         for combo, action in commands.items():
-            made = dialogs.row(combo, action)
+            made = dialogs.row(combo)
+            made.set_subtitle(keys.readable(action))  # however long it is: the end is where something could hide
             made.add_css_class("monospace")
             rows.append(made)
         return dialogs.group("Hotkeys that start programs", "They are left out, because they could start anything.", *rows)

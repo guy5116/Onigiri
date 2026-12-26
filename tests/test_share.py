@@ -114,6 +114,19 @@ def test_export_drops_hotkeys_that_mention_your_name(ctx, tmp_path, monkeypatch)
         assert parse(archive.read("theme.toml").decode(), "tekka")["keys.binds"] == kept
 
 
+def test_export_leaves_out_text_that_mentions_you(ctx, tmp_path, monkeypatch):
+    monkeypatch.setattr(ctx, "home", ctx.home.parent / "alice")
+    theme = parse(THEME.replace("Tuna.", "Made on Alice's laptop"), "tekka").with_values({
+        "boot.title": "alice laptop", "fastfetch.separator": "alice: ", "claude.spinner_verbs": ["alice cooks", "Folding"],
+        "boot.splash_title": "Malice"})
+    Library(ctx).save(theme)
+    with zipfile.ZipFile(share.export_theme(ctx, "tekka", tmp_path)) as archive:
+        text = archive.read("theme.toml").decode()
+    assert not share._personal(text, str(ctx.home)), text
+    assert parse(text, "tekka").values.items() >= {"claude.spinner_verbs": ["Folding"], "boot.splash_title": "Malice"}.items()
+    assert parse(text, "tekka").author == "somebody"
+
+
 def test_a_bare_theme_file_works(ctx, tmp_path):
     path = tmp_path / "from a gist.toml"
     path.write_bytes(b"\xef\xbb\xbf" + THEME.replace('name = "Tekka"\n', "").replace("\n", "\r\n").encode())
@@ -150,6 +163,26 @@ def test_smuggled_commands_never_get_in(ctx, packed, keys, action):
     theme = share.import_theme(ctx, packed({"theme.toml": f'{THEME}[keys]\n"Mod+Q" = "{escaped}"\n'}))
     assert not theme["keys.binds"]
     assert "evil" not in (ctx.user_themes / "tekka/theme.toml").read_text()
+
+
+def test_more_hotkeys_than_anybody_can_look_through(ctx, packed, keys):
+    """They could never be applied, and they would push the ones that start programs out of sight."""
+    many = "".join(f'"Mod+{mods}F{i}" = "close-window"\n' for i in range(1, 25) for mods in (
+        "", *(f"{a}{b}{c}{d}" for a in ("", "Shift+") for b in ("", "Ctrl+") for c in ("", "Alt+")
+              for d in ("ISO_Level3_Shift+", "ISO_Level5_Shift+", "ISO_Level3_Shift+ISO_Level5_Shift+"))))
+    assert many.count("\n") > keys.MAX_BINDS
+    with pytest.raises(ThemeError, match="hotkeys"):
+        share.inspect_theme(ctx, packed({"theme.toml": f"{THEME}[keys]\n{many}"}))
+
+
+def test_what_one_would_want_to_know_first(ctx, packed, keys):
+    pale = '\n[terminal]\nbackground="#101014"\nforeground="#121216"\n'
+    binds = '[keys]\n"Mod+Return" = "off"\n"Mod+Q" = "off"\n"Ctrl+C" = "suspend"\n"Mod+W" = "close-window"\n'.replace(
+        '"off"', f'"{keys.DISABLED}"')
+    care = " / ".join(share.inspect_theme(ctx, packed({"theme.toml": THEME + pale + binds})).care)
+    assert "in the terminal can hardly be read" in care and "in windows" not in care
+    assert "turns 2 hotkeys off: " in care and "Ctrl+C suspends the computer" in care and "Mod+W" not in care
+    assert share.inspect_theme(ctx, packed({"theme.toml": THEME + BINDS})).care == ()
 
 
 # ---- what else may be in there

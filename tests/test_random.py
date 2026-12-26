@@ -5,6 +5,7 @@ disk is full, the process dies in the middle. A model keeps what must be true.
 ONIGIRI_RANDOM=5000 tries that many desktops instead of a few (5000-9000: others); ONIGIRI_SEED=17 only that one.
 """
 
+import contextlib
 import errno
 import os
 import random
@@ -91,6 +92,7 @@ class World:
     def __init__(self, seed, ctx):
         self.dice, self.ctx, self.engine, self.count, self.log = random.Random(seed), ctx, e.Engine(ctx), 0, []
         self.links, self.dots = random.Random(f"links {seed}"), ctx.home / "dots"  # dice of their own, so that old seeds stay
+        self.more = random.Random(f"more {seed}")
         self.dots.mkdir()
         self.theirs = dict.fromkeys(SETTINGS, "/theirs")  # what each setting would be without Onigiri
         self.steps, self.backups, self.protected = [], {}, None
@@ -117,6 +119,9 @@ class World:
         path = self.ctx.config / self.dice.choice(SHARED)
         if self.links.random() < 0.2:
             self.adopt(path)
+        if self.more.random() < 0.1 and path.exists():
+            self.log[-1] += f" (deletes {path.name})"
+            return path.unlink()
         text, self.count = path.read_bytes() if path.exists() else b"", self.count + 1
         line = b"edit%d\n" % self.count
         path.write_bytes(self.dice.choice([line + text, text + (b"" if not text or text.endswith(b"\n") else b"\n") + line]))
@@ -253,10 +258,19 @@ class World:
             assert accident or self.stuck() or not state["history"] and name == "undo", error
             said = "Not everything" in str(error) or "except:" in str(error)
             assert said or self.look() == before, f"half done, without a word: {error}"
+        if self.engine.interrupted() and self.more.random() < 0.3:  # the next command need not be `recover`
+            self.log[-1] += " (backup first)"
+            with contextlib.suppress(OnigiriError):
+                made = self.engine.backup_now("after an accident")
+                assert not self.engine.interrupted() and self.holds(made, self.look()), "a backup of half a change"
         with self.engine.lock():
             self.engine.recover()
         assert not self.engine.interrupted()
         self.compare(name, before, state, was, prepared, outcome, check)
+
+    def holds(self, made, look):
+        held = {entry.path: self.engine.backups.content(entry) for entry in made.held if not entry.path.startswith("onigiri/")}
+        return held == look.files
 
     def edited(self, look):
         step = self.steps[-1]
@@ -334,7 +348,7 @@ class World:
         known, live = self.engine.state()["originals"].get(" ".join(setting)), now.settings[setting]
         return known["before"] if known and live in known["ours"] else live
 
-    def always(self, before):
+    def always(self, before, name):
         """True after every single operation."""
         now = self.look()
         for setting in SETTINGS:
@@ -342,7 +356,7 @@ class World:
             assert theirs == really, f"Onigiri takes {theirs} for the person's {setting[1]}, but it is {really}"
         gone = {line for name, data in before.files.items() for line in data.splitlines() if line.startswith(b"edit")
                 and line not in now.files.get(name, b"").splitlines()}
-        if gone:
+        if gone and name != "edit":  # or the person has deleted them
             store = self.engine.backups
             kept = b"\n".join(store.content(entry) or b"" for made in store.list() for entry in made.entries).splitlines()
             assert gone <= set(kept), f"{gone} is in no config any more, and in no backup"
@@ -412,9 +426,55 @@ def test_everything_stays_as_promised(ctx, monkeypatch, seed):
         before = world.look()
         try:
             world.change(name) if name in CHANGES else getattr(world, name)()
-            world.always(before)
+            world.always(before, name)
         except (AssertionError, Exception) as error:
             raise AssertionError(f"{error}\nseed {seed}, after:\n  " + "\n  ".join(world.log[-12:])) from error
     if world.protected:
         world.protect()  # so that the folder can be deleted
     assert not world.engine.backups.damaged()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_an_editor_that_saves_all_the_time(ctx, monkeypatch, seed):
+    """Whatever Onigiri does at that moment: a line that somebody wrote is in the config afterwards, or at least in a backup."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    apps = (App(0, "one.conf", "end"), App(1, "one.conf", "start"), App(2, "two.conf", "end"))
+    for module in (registry, e):
+        monkeypatch.setattr(module, "all_targets", lambda: apps)
+    world, wait, lines = World(seed, ctx), [0], set()
+    dice = world.more
+
+    def save():
+        wait[0] -= 1
+        if wait[0] == 0:
+            lines.add(line := b"saved%d" % len(lines))
+            path = ctx.config / dice.choice(SHARED)
+            path.write_bytes((path.read_bytes() if path.exists() else b"") + b"\n" + line + b"\n")
+
+    def busy(real):
+        def call(*args, **kwargs):
+            save()
+            return real(*args, **kwargs)
+        return call
+
+    with monkeypatch.context() as patch:
+        for module, name in ((os, "fchmod"), (os, "mkdir"), (os, "fsync"), (tempfile, "mkstemp")):
+            patch.setattr(module, name, busy(getattr(module, name)))
+        for _ in range(STEPS // 2):
+            wait[0], name = dice.randrange(1, 40), dice.choice(CHANGES[:-1])
+            try:
+                if name == "apply":
+                    world.engine.apply(world.engine.plan(world.theme()))
+                elif name == "undo":
+                    world.engine.undo(force=dice.random() < 0.5)
+                else:
+                    world.engine.eject()
+            except OnigiriError as error:
+                assert any(words in str(error) for words in ("changed by another", "edited since", "nothing to undo", "does not hold")), error
+            assert not world.engine.interrupted()
+            store = world.engine.backups
+            there = b"\n".join([*world.look().files.values(), *(path.read_bytes() for path in store.objects.glob("??/*"))])
+            assert lines <= set(there.splitlines()), f"lost in {name}, seed {seed}"
+    world.engine.eject()
+    look = world.look()
+    assert look.settings == world.theirs and not any(b"onigiri" in data for data in look.files.values())

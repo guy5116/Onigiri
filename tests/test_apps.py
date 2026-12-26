@@ -172,6 +172,20 @@ def test_btop_remembers_the_theme_you_picked_last(ctx, person, theme):
     assert 'color_theme = "nord"' in conf.read_text()
 
 
+@pytest.mark.parametrize("target, key, file, line", [
+    ("btop", "theme", "btop/btop.conf", '"x"\nshown_boxes = "evil"'), ("zellij", "theme", "zellij/config.kdl", '"x"\ndefault_shell "evil"'),
+    ("yazi", "dark", "yazi/theme.toml", '"x"\n[evil]\nrun = "evil"'), ("micro", "colorscheme", "micro/settings.json", '"x", "evil": true')])
+def test_eject_puts_back_a_value_and_nothing_else(ctx, person, theme, target, key, file, line):
+    """What was there before is kept in a file, and that may come from the backup of a stranger."""
+    person(target)
+    apply(target, theme, ctx)
+    memory = Before.file(ctx, target)
+    assert key in memory.read_text()
+    memory.write_text(json.dumps({key: line}))
+    eject(target, ctx)
+    assert "evil" not in (ctx.config / file).read_text()
+
+
 def test_eject_leaves_a_theme_you_picked_since(ctx, person, theme):
     conf = person("btop") / ".config/btop/btop.conf"
     apply("btop", theme, ctx)

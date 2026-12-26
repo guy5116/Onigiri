@@ -321,10 +321,12 @@ def test_tide_never_puts_back_code(ctx, home):
     memory.parent.mkdir(parents=True)
     entry = {"before": ["' ; touch owned ; '"], "ours": ["·"]}
     names = ("prompt_icon_connection", "pwd_icon", "pwd_icon_home")
-    memory.write_text(json.dumps({name: entry for name in names} | {"os_color": {"before": ["a\0b"], "ours": ["·"]}}))
-    tide_set(ctx, **{name: ["·"] for name in (*names, "os_color")})
+    others = {"os_color": ["a\0b"], "time_color": ["\x1b]52;c;ZXZpbA==\x07"], "left_prompt_items": ["x/evil"]}
+    memory.write_text(json.dumps({name: entry for name in names} | {name: {"before": value, "ours": ["·"]}
+                                                                    for name, value in others.items()}))
+    tide_set(ctx, **{name: ["·"] for name in (*names, *others)})
     eject(ctx, "tide")
-    assert all(tide(ctx, name) == ["·"] for name in names)
+    assert all(tide(ctx, name) == ["·"] for name in (*names, *others))
 
 
 def test_tide_only_uses_allowed_names(ctx):
@@ -340,7 +342,8 @@ def test_tide_hook(ctx, home, run):
     out = run("fish", "-i", "-c", "function tide; echo reloaded; end; emit fish_prompt; echo first; "
               "set -g tide_pwd_color_dirs 123456; set -g tide_prompt_pad_items true; "
               "emit fish_prompt; emit fish_prompt; echo last")
-    assert re.findall("first|reloaded|last", out) == ["first", "reloaded", "last"]
+    # Whole lines only: fish also tells the terminal its folder, and that may be called anything
+    assert re.findall("^(?:.*\x07)?(first|reloaded|last)$", out, re.M) == ["first", "reloaded", "last"]
 
 
 def test_tide_detect(ctx, home, installed):

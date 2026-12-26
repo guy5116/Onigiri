@@ -22,11 +22,12 @@ running, a file belongs to root) is left as it is as a whole, named, and kept in
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from onigiri.stage import FileChange, SettingChange, Stage
 from onigiri.targets import Problem, Target, all_targets, get_targets
 from onigiri.theme import Theme
 
+FORMAT = 1  # of state.json
 MAX_HISTORY = 30
 BASELINE = "before Onigiri"
 Progress = Callable[[str], None]
@@ -55,6 +57,7 @@ class Plan:
     absent: dict[str, str] = field(default_factory=dict)  # target id -> why it cannot be themed here
     notes: list[str] = field(default_factory=list)
     partial: bool = False  # only some apps were asked for
+    seen: str | None = None  # the last change when this was planned. None: whatever it was
 
     @property
     def fatal(self) -> list[Problem]:
@@ -112,6 +115,14 @@ class Done:
 Finish = Callable[[dict[str, Any], Done], None]
 
 
+class _Refused(ApplyError):
+    """This one file cannot be replaced, which nobody could know before."""
+
+    def __init__(self, path: Path, why: str, message: str):
+        super().__init__(message)
+        self.path, self.why = path, why
+
+
 def _digest(data: bytes | None) -> str | None:
     return None if data is None else fsio.digest(data)
 
@@ -149,6 +160,7 @@ class Engine:
         self.progress = progress or (lambda message: None)
         self._state_file = ctx.own_state / "state.json"
         self._journal = ctx.own_state / "journal.json"
+        self._stuck: dict[Path, str] = {}  # what turned out to be out of reach while going back, and why
 
     # ---- what we remember between runs
     def _stored(self) -> Any:
@@ -183,7 +195,7 @@ class Engine:
             if self.damaged():
                 damaged = fsio.read_bytes(self._state_file) or b""
                 fsio.atomic_write(self._state_file.with_name("state.json.damaged"), damaged, 0o600)
-            fsio.atomic_write(self._state_file, json.dumps(state, indent=1).encode(), 0o600)
+            fsio.atomic_write(self._state_file, json.dumps(state | {"format": FORMAT}, indent=1).encode(), 0o600)
         except OSError as error:
             raise ApplyError(f"cannot write {self.ctx.tilde(self._state_file)}: {error.strerror or error}") from error
 
@@ -215,13 +227,16 @@ class Engine:
         get_targets(list(skip))  # complain about typos
         chosen = get_targets(list(only) if only is not None else None)
         stage = Stage(self.ctx)
-        plan = Plan(theme, [], [], [], {}, partial=only is not None)
+        state = self.state()
+        plan = Plan(theme, [], [], [], {}, partial=only is not None, seen=state["last_change"])
         for target in chosen:
             if target.id in skip or (only is None and target.id in theme.skip):
                 continue
             reason = target.detect(self.ctx)
             if reason:
                 plan.absent[target.id] = reason
+                if only is None and (missed := target.missed(self.ctx)):  # else it would look as if all had been done
+                    stage.notes.append(missed)
                 continue
             self.progress(f"Preparing {target.name}")
             child = Stage(self.ctx, stage)
@@ -240,24 +255,43 @@ class Engine:
             stage.merge(child)
             plan.targets.append(target)
         for target in plan.targets:
-            back = self._give_back(stage, target.sources(self.ctx).settings)
+            back = self._give_back(stage, target.sources(self.ctx).settings, state["originals"])
             plan.problems += [Problem(target.id, why) for why in back.left]
             for setting in back.settings:
                 plan.owners.setdefault(setting.name, []).append(target)
-        plan.files, plan.settings, plan.notes = stage.file_changes(), stage.setting_changes(), list(dict.fromkeys(stage.notes))
+        plan.files, plan.notes = stage.file_changes(), list(dict.fromkeys(stage.notes))
+        plan.settings, stay = [], []
+        for setting in stage.setting_changes():
+            back = setting.before is None or self.ctx.providers[setting.provider].harmless(setting.key, setting.before)
+            (plan.settings if back else stay).append(setting)
+        if stay:
+            plan.notes.append("These settings have odd values that Onigiri could not put back later, so they stay as they are: "
+                              + _some([self._name(s.name) for s in stay]))
+        plan.notes += [f"{self.ctx.tilde(f.path)} is a hard link. Its other names will keep the old content"
+                       for f in plan.files if f.before is not None and self._other_names(f.path)]
         return plan
+
+    @staticmethod
+    def _other_names(path: Path) -> bool:
+        try:
+            return path.stat().st_nlink > 1
+        except OSError:
+            return False
+
+    def _locked(self, change: FileChange) -> str:
+        return self._stuck.get(change.path) or fsio.locked(change.path, remove=change.after is None)
 
     def _check_writable(self, stage: Stage) -> None:
         for change in stage.file_changes():
-            why = fsio.locked(change.path, remove=change.after is None)
+            why = self._locked(change)
             if why:
                 raise ConflictError(f"{self.ctx.tilde(change.path)} cannot be changed: {why}",
-                                    "Onigiri only changes your own files.")
+                                    "Onigiri only changes your own files." if "user" in why else "")
 
     # ---- settings we changed and nobody asks for any more
-    def _give_back(self, stage: Stage, keys: Iterable[Setting]) -> Back:
+    def _give_back(self, stage: Stage, keys: Iterable[Setting], originals: Mapping[str, dict[str, Any]]) -> Back:
         """Put the original values of these settings on the stage, except where a target or the person decided otherwise."""
-        originals, back = self.state()["originals"], Back()
+        back = Back()
         entries = {(provider, key): originals[f"{provider} {key}"] for provider, key in keys if f"{provider} {key}" in originals}
         wanted = [(*key, entry["before"]) for key, entry in entries.items() if key not in stage._settings]
         self._settings_back(back, wanted, {}, {f"{p} {k}": entry["ours"] for (p, k), entry in entries.items()}, stage)
@@ -291,10 +325,12 @@ class Engine:
             for key, value in values.items():
                 name = f"{provider} {key}"
                 if not alike(now[key], value):
-                    if ours is not None and name in ours and not _among(now[key], ours[name]):
-                        back.chosen.append(name)
-                        back.originals[name] = None
-                        continue
+                    if ours is not None and name in ours:
+                        value = source.theirs(key, now[key], ours[name], value)
+                        if alike(now[key], value):
+                            back.chosen.append(name)
+                            back.originals[name] = None
+                            continue
                     if value is None and not source.can_unset or not source.harmless(key, value):
                         stuck.append(self._name(name))
                         continue
@@ -307,7 +343,7 @@ class Engine:
     def _leave_for_later(self, back: Back, whole_apps: bool = True) -> None:
         """Take out what cannot be written, and the rest of the same app with it: half of its configs may not fit together."""
         for change in back.files:
-            why = fsio.locked(change.path, remove=change.after is None)
+            why = self._locked(change)
             if why:
                 back.waiting.append(str(change.path))
                 back.left.append(f"{self.ctx.tilde(change.path)}: {why}")
@@ -335,10 +371,9 @@ class Engine:
             else:
                 state["originals"][setting.name] = {"before": theirs, "ours": step["set"][setting.name]}
 
-    @staticmethod
-    def _theirs(state: Mapping[str, Any], name: str, value: str | None) -> str | None:
-        known = state["originals"].get(name)
-        return known["before"] if known and _among(value, known["ours"]) else value
+    def _theirs(self, state: Mapping[str, Any], name: str, value: str | None) -> str | None:
+        known, (provider, _, key) = state["originals"].get(name), name.partition(" ")
+        return self.ctx.providers[provider].theirs(key, value, known["ours"], known["before"]) if known else value
 
     @staticmethod
     def _settle_originals(state: dict[str, Any], back: Back, done: Done) -> None:
@@ -401,8 +436,14 @@ class Engine:
         """Is all still as planned? Then back it up and open the journal."""
         for change in files:
             self._unchanged(change)
+        for folder in {fsio.real_target(change.path).parent for change in files}:
+            # After a power cut, btrfs may bring back what was gone already. Themes and hotkeys are saved without the lock
+            fsio.sweep(folder, older=60 if _inside(folder, [self.ctx.own_config]) else 0)
         for provider, planned in _by_provider((s.provider, s.key, s.before) for s in settings).items():
-            now = self.ctx.providers[provider].get(planned)
+            try:
+                now = self.ctx.providers[provider].get(planned)
+            except OnigiriError as error:
+                raise ApplyError(f"{error.message}. Nothing was changed.", error.hint) from error
             changed = [self._name(f"{provider} {key}") for key in planned if not alike(now[key], planned[key])]
             if changed:
                 raise ConflictError(f"{_some(changed)}: changed by you or another program just now", "Try again.")
@@ -419,7 +460,10 @@ class Engine:
 
     def _unchanged(self, change: FileChange) -> None:
         if fsio.read_bytes(change.path) != change.before:
-            raise ConflictError(f"{self.ctx.tilde(change.path)} was changed by another program just now", "Try again.")
+            raise self._changed(change)
+
+    def _changed(self, change: FileChange) -> ConflictError:
+        return ConflictError(f"{self.ctx.tilde(change.path)} was changed by another program just now", "Try again.")
 
     def _write(self, files: Sequence[FileChange]) -> None:
         for change in files:
@@ -429,9 +473,15 @@ class Engine:
                 if change.after is None:
                     fsio.remove(change.path)
                 else:
-                    fsio.atomic_write(change.path, change.after, change.mode)
+                    fsio.atomic_write(change.path, change.after, change.mode, expected=change.before)
+            except fsio.Changed:
+                raise self._changed(change) from None
             except OSError as error:
-                raise ApplyError(f"{self.ctx.tilde(change.path)} cannot be changed: {error.strerror or error}") from error
+                why = error.strerror or str(error)
+                said = f"{self.ctx.tilde(change.path)} cannot be changed: {why}"
+                if error.errno in (errno.EPERM, errno.EACCES, errno.EBUSY, errno.EROFS):
+                    raise _Refused(change.path, why, said) from error
+                raise ApplyError(said) from error
         for change in files:  # before the settings: Noctalia may rewrite some of these when its colours change
             if fsio.read_bytes(change.path) != change.after:
                 raise ApplyError(f"{self.ctx.tilde(change.path)} does not hold what was written")
@@ -449,6 +499,7 @@ class Engine:
                 now = source.get(values)
             except OnigiriError:
                 continue
+            deaf = []
             for key, value in values.items():
                 name = f"{provider} {key}"
                 if name in done.refused and alike(now[key], before[name]):
@@ -456,7 +507,12 @@ class Engine:
                     continue
                 if alike(now[key], value):  # perhaps it only answered late
                     done.refused.pop(name, None)
+                elif value is not None and alike(now[key], before[name]) and name not in done.refused:
+                    deaf.append(self._name(name).removeprefix(f"{source.name} "))
+                    continue  # what it says is still theirs, not ours
                 made[name] = [value] if now[key] == value else [value, now[key]]
+            if deaf:
+                done.remarks.append(f"{source.name} accepted these settings, but still answers with the old values: {_some(deaf)}")
 
     def _set_what_goes(self, done: Done, provider: str, values: Mapping[str, str | None]) -> None:
         source = self.ctx.providers[provider]
@@ -517,7 +573,8 @@ class Engine:
             name = self.ctx.tilde(path)
             try:
                 fsio.sweep(fsio.real_target(path).parent)
-                now = _digest(fsio.read_bytes(path))
+                held = fsio.read_bytes(path)
+                now = _digest(held)
                 if now == entry.sha256:
                     continue
                 if now != step["after"].get(str(path)):
@@ -531,7 +588,7 @@ class Engine:
                 if before is None:
                     fsio.remove(path)
                 else:
-                    fsio.atomic_write(path, before, entry.mode)
+                    fsio.atomic_write(path, before, entry.mode, expected=held)
             except (OSError, OnigiriError) as error:
                 back.waiting.append(str(path))
                 back.left.append(f"{name}: {error}")
@@ -561,13 +618,18 @@ class Engine:
     def _remember(self, backup: Backup, step: dict[str, Any], waiting: list[str]) -> None:
         """Settings that a failed change left behind: undo goes on with them, and eject knows whose they are."""
         state, before = self.state(), {f"{provider} {key}": value for provider, key, value in backup.settings}
+        noted = [s for s in state["history"] if s["backup"] == step["backup"]]  # the recovery itself was cut off after this
+        state["history"] = [s for s in state["history"] if s["backup"] != step["backup"]]
         originals = dict(state["originals"])
         for name in waiting:
             known = state["originals"].get(name, {"ours": []})["ours"]
             theirs = self._theirs(state, name, before[name])
             ours = [v for v in dict.fromkeys([*known, *step.get("set", {}).get(name, ())]) if v != theirs]
             state["originals"][name] = {"before": theirs, "ours": ours}
-        step = {**step, "waiting": waiting, "originals": _difference(originals, state["originals"])}
+        difference = _difference(originals, state["originals"])
+        for earlier in noted:
+            difference |= {name: entry for name, entry in earlier.get("originals", {}).items() if name in waiting}
+        step = {**step, "waiting": waiting, "originals": difference}
         state["history"] = [*state["history"], step][-MAX_HISTORY:]
         self._save_state(state)
 
@@ -576,6 +638,9 @@ class Engine:
 
     def recover(self) -> str:
         """Finish putting back a change that was cut off (crash, power loss). The caller holds the lock."""
+        stored = self._stored()
+        if isinstance(stored, dict) and isinstance(stored.get("format"), int) and stored["format"] > FORMAT:
+            raise OnigiriError("Onigiri's notes were written by a newer version, which this one would damage", "Update Onigiri.")
         data = fsio.read_bytes(self._journal)
         if data is None:
             return ""
@@ -603,9 +668,25 @@ class Engine:
 
     def _settle(self) -> None:
         """What was planned before a recovery no longer fits what is on the disk after it."""
+        fsio.sweep(self.ctx.own_state)  # half-written notes of an Onigiri that was killed
         recovered = self.recover()
         if recovered:
             raise ConflictError(recovered, "Run the command again.")
+
+    def _as_far_as_possible(self, attempt: Callable[[], Outcome]) -> Outcome:
+        """Going back. Some files turn out to be out of reach only when they are to be replaced (`chattr +a`, a mount). All of
+        that attempt was taken back then, and the next one leaves them out."""
+        try:
+            while True:
+                try:
+                    return attempt()
+                except ApplyError as error:
+                    cause = error.__cause__
+                    if not isinstance(cause, _Refused) or cause.path in self._stuck or self.interrupted():
+                        raise
+                    self._stuck[cause.path] = cause.why
+        finally:
+            self._stuck = {}
 
     # ---- what people do
     def apply(self, plan: Plan) -> Outcome:
@@ -623,6 +704,8 @@ class Engine:
 
         with self.lock():
             self._settle()
+            if plan.seen not in (None, self.state()["last_change"]):  # also files that were right already may differ now
+                raise ConflictError("another Onigiri has changed something just now", "Try again.")
             left_out = self._baseline(plan)
             done = self.commit(plan.files, plan.settings, note=f"apply {plan.theme.slug}", finish=finish)
         return Outcome(len(plan.files), len(plan.settings), done.backup,
@@ -639,12 +722,15 @@ class Engine:
         Returns what is not in it, for people.
         """
         state = self.state()
-        if plan.empty or state["baseline"]:
+        if plan.empty or self.backups.holds(state["baseline"]):
             return []
-        known = [b.id for b in self.backups.list() if b.kind == "manual" and b.note == BASELINE]  # our state got lost
+        known, lost = self._first_backup(), not state["baseline"]
         if known:
-            state["baseline"] = known[-1]
+            said = self._settings_nobody_knows(known, "so what they are now counts as yours") if lost else []
+            state["baseline"] = known.id
             self._save_state(state)
+            return said
+        if not lost and (state["theme"] or self.traces()):  # it was deleted, and now is not "before Onigiri" any more
             return []
         self.progress("Backing up your configs as they are now")
         paths, settings = self.everything()
@@ -656,6 +742,18 @@ class Engine:
         more = len(made.skipped) - 5
         return ["The backup of how everything looked before Onigiri leaves this out:", *made.skipped[:5],
                 *([f"and {more} more. The backup “{BASELINE}” lists them all."] if more > 0 else [])]
+
+    def _first_backup(self) -> Backup | None:
+        return next((b for b in reversed(self.backups.list()) if b.kind == "manual" and b.note == BASELINE), None)
+
+    def _settings_nobody_knows(self, first: Backup, so: str) -> list[str]:
+        """Our notes got lost. Files say for themselves what is ours, settings do not."""
+        back = Back()
+        self._settings_back(back, first.settings, {})
+        if not back.settings:
+            return []
+        return [f"Onigiri's notes are gone, {so}: {_some([self._name(s.name) for s in back.settings])}. "
+                f"What they were before Onigiri is in backup {first.id}."]
 
     def reload(self, targets: Sequence[Target], plan: Plan) -> list[str]:
         messages = []
@@ -700,37 +798,40 @@ class Engine:
             recovered = self.recover()
             if recovered:
                 return Outcome(0, 0, "", [recovered])
-            state = self.state()
-            if not state["history"]:
-                raise OnigiriError("there is nothing to undo")
-            step = state["history"][-1]
-            try:
-                back = self._before(self.backups.load(step["backup"]), step, force)
-            except BackupError as error:
-                if not force:
-                    raise BackupError(f"the last change cannot be taken back: {error.message}",
-                                      "`onigiri undo --force` leaves out what is damaged; "
-                                      "the next undo reaches the change before it.") from error
-                back = Back(notes=[f"The change “{step['note']}” cannot be taken back: {error.message}. "
-                                   "It stays, and the next undo reaches the change before it."])
-                step |= {"theme_before": state["theme"], "look_before": state["look"]}
-            give_up = force and "waiting" in step
+            return self._as_far_as_possible(lambda: self._undo(force))
 
-            def finish(state: dict[str, Any], done: Done) -> None:
-                self._settle_originals(state, back, done)
-                waiting = [*back.waiting, *done.refused]
-                if waiting and not give_up:
-                    rest = {name: entry for name, entry in step.get("originals", {}).items()
-                            if name not in back.originals or name in done.refused}
-                    state["history"][-1] |= {"waiting": waiting, "originals": rest}
-                else:
-                    state["history"].pop()
-                    state |= {"theme": str(step.get("theme_before", "")), "look": str(step.get("look_before", ""))}
-                    for earlier in state["history"]:  # they knew these settings before what stays now
-                        noted = earlier.get("originals") or {}
-                        earlier["originals"] = {name: entry for name, entry in noted.items() if name not in waiting}
+    def _undo(self, force: bool) -> Outcome:
+        state = self.state()
+        if not state["history"]:
+            raise OnigiriError("there is nothing to undo")
+        step = state["history"][-1]
+        try:
+            back = self._before(self.backups.load(step["backup"]), step, force)
+        except BackupError as error:
+            if not force:
+                raise BackupError(f"the last change cannot be taken back: {error.message}",
+                                  "`onigiri undo --force` leaves out what is damaged; "
+                                  "the next undo reaches the change before it.") from error
+            back = Back(notes=[f"The change “{step['note']}” cannot be taken back: {error.message}. "
+                               "It stays, and the next undo reaches the change before it."])
+            step |= {"theme_before": state["theme"], "look_before": state["look"]}
+        give_up = force and "waiting" in step
 
-            done = self.commit(back.files, back.settings, note=f"undo {step['note']}", finish=finish, strict=False)
+        def finish(state: dict[str, Any], done: Done) -> None:
+            self._settle_originals(state, back, done)
+            waiting = [*back.waiting, *done.refused]
+            if waiting and not give_up:
+                rest = {name: entry for name, entry in step.get("originals", {}).items()
+                        if name not in back.originals or name in done.refused}
+                state["history"][-1] |= {"waiting": waiting, "originals": rest}
+            else:
+                state["history"].pop()
+                state |= {"theme": str(step.get("theme_before", "")), "look": str(step.get("look_before", ""))}
+                for earlier in state["history"]:  # they knew these settings before what stays now
+                    noted = earlier.get("originals") or {}
+                    earlier["originals"] = {name: entry for name, entry in noted.items() if name not in waiting}
+
+        done = self.commit(back.files, back.settings, note=f"undo {step['note']}", finish=finish, strict=False)
         return self._outcome(done, back, "That stays as it is now. `onigiri eject` takes out what is left." if give_up else
                              "Run `onigiri undo` again when that is solved. `onigiri undo --force` gives it up.")
 
@@ -743,6 +844,8 @@ class Engine:
                 continue  # done already
             try:
                 before = fsio.read_bytes(path)
+                if before is None and fsio.away(path):
+                    raise fsio.Away(fsio.away(path))
             except OnigiriError as error:
                 back.waiting.append(str(path))
                 back.left.append(error.message)
@@ -799,13 +902,16 @@ class Engine:
         return paths, list(dict.fromkeys(settings))
 
     def backup_now(self, note: str = "", only: Sequence[str] | None = None) -> Backup:
-        if only is None:
-            paths, settings = self.everything()
-        else:
-            sources = [target.sources(self.ctx) for target in get_targets(list(only))]
-            paths = [path for source in sources for path in source.paths]
-            settings = list(dict.fromkeys(key for source in sources for key in source.settings))
+        chosen = None if only is None else get_targets(list(only))
         with self.lock():
+            self._settle()  # half a change is not worth keeping, and nobody would know whose its settings are
+            if chosen is None:
+                paths, settings = self.everything()
+            else:
+                sources = [target.sources(self.ctx) for target in chosen]
+                paths = [path for source in sources for path in source.paths]
+                settings = list(dict.fromkeys(key for source in sources for key in source.settings
+                                              if self.ctx.providers[key[0]].installed()))
             state = self.state()
             return self.backups.create(paths, settings, note=note, theme=state["theme"], originals=state["originals"],
                                        only=None if only is None else list(only))
@@ -875,7 +981,10 @@ class Engine:
                 back.left.append(f"{target.name}: {error.message}")
                 continue
             for path, content in child._files.items():
-                if path in listed or not self.backups.would_hold(path, paths):
+                if path in listed or content == child._disk[path]:
+                    continue
+                if backup.theme and not self.backups.would_hold(path, paths):  # else it cannot have been there
+                    back.notes.append(f"{self.ctx.tilde(path)} is not in this backup, so it stays as it is")
                     continue
                 if content is None:
                     stage.delete(path)
@@ -887,45 +996,83 @@ class Engine:
         """`files` and `settings` are what `restore` said and the person has seen."""
         with self.lock():
             self._settle()
-            backup = self.backups.load(backup_id)
-            back = self.restore(backup.id, only)
-            # Only a whole backup, restored as a whole, brings its theme back
-            whole = backup.only is None and only is None and not back.left
-            whole = whole and {f.path for f in back.files} <= {f.path for f in files}
-            wanted = {s.name for s in settings}
-            missing = {s.name for s in back.settings} - wanted
-            back.files, back.settings = list(files), list(settings)
-            back.originals = {name: entry for name, entry in back.originals.items() if name not in missing}
+            return self._as_far_as_possible(lambda: self._restore(self.backups.load(backup_id), files, settings, only))
 
-            def finish(state: dict[str, Any], done: Done) -> None:
-                self._add_step(state, done)
-                self._settle_originals(state, back, done)
-                if whole and not missing and not done.refused:
-                    state |= {"theme": backup.theme, "look": ""}
+    def _restore(self, backup: Backup, files: Sequence[FileChange], settings: Sequence[SettingChange],
+                 only: Sequence[str] | None) -> Outcome:
+        back = self.restore(backup.id, only)
+        known = {f.path for f in back.files} <= {f.path for f in files}
+        missing = {s.name for s in back.settings} - {s.name for s in settings}
+        back.files = [f for f in files if str(f.path) not in back.waiting]
+        back.settings = [s for s in settings if s.name not in back.waiting]
+        back.originals = {name: entry for name, entry in back.originals.items() if name not in missing}
+        # Only a whole backup, restored as a whole, brings its theme back
+        whole = backup.only is None and only is None and not back.left and known
 
-            done = self.commit(files, settings, note=f"restore {backup.id}", finish=finish, strict=False)
+        def finish(state: dict[str, Any], done: Done) -> None:
+            self._add_step(state, done)
+            self._settle_originals(state, back, done)
+            if whole and not missing and not done.refused:
+                state |= {"theme": backup.theme, "look": ""}
+
+        done = self.commit(back.files, back.settings, note=f"restore {backup.id}", finish=finish, strict=False)
         return self._outcome(done, back, f"Run `onigiri backup restore {backup.id}` again when that is solved.")
 
     # ---- without Onigiri
     def _without_us(self) -> Back:
         """The way to configs that know nothing of Onigiri."""
-        stage, left, waiting = Stage(self.ctx), [], set()
+        stage, left, waiting, places = Stage(self.ctx), [], set(), []
+        state = self.state()
+        changed = {Path(name) for step in state["history"] for name in step["after"]}
         for target in all_targets():
             child = Stage(self.ctx, stage)
+            sources = target.sources(self.ctx)
+            places += sources.paths
             try:
                 target.eject(child)
                 child.setting_changes()
                 self._check_writable(child)
             except OnigiriError as error:
-                left.append(f"{target.name} still has Onigiri's lines: {error.message}. {error.hint}".strip())
-                waiting |= set(target.sources(self.ctx).settings)
+                away = isinstance(error, fsio.Away)
+                if away and not any(_inside(path, sources.paths) for path in changed):
+                    continue  # somebody's dead link, and we were never there
+                left.append(f"{target.name} {'may still have' if away else 'still has'} Onigiri's lines: {error.message}. "
+                            f"{error.hint}".strip())
+                waiting |= set(sources.settings)
                 continue
             stage.merge(child)
-        names = [name.partition(" ") for name in self.state()["originals"]]
-        back = self._give_back(stage, [(provider, key) for provider, _, key in names if (provider, key) not in waiting])
-        back.files, back.settings = stage.file_changes(), stage.setting_changes()
+        for path in sorted(changed):
+            if fsio.away(path) and not any(fsio.away(path) in text for text in left):
+                left.append(f"{self.ctx.tilde(path)} may still have Onigiri's lines: {fsio.away(path)}")
+            elif not _inside(path, places) and self._speaks_of_us(path):
+                left.append(f"{self.ctx.tilde(path)} still has Onigiri's lines, but is not where that app's config is now. "
+                            "Set XDG_CONFIG_HOME and the like as they were then")
+        names = [name.partition(" ") for name in state["originals"]]
+        back = self._give_back(stage, [(provider, key) for provider, _, key in names if (provider, key) not in waiting],
+                               state["originals"])
+        back.files, back.settings = self._keep_empty(stage.file_changes(), state["baseline"]), stage.setting_changes()
         back.left, back.notes = left + back.left, back.notes + stage.notes
         return back
+
+    def _keep_empty(self, files: list[FileChange], first: str) -> list[FileChange]:
+        """A config that held nothing before us goes back to that. zsh, for one, asks questions if there is no .zshrc at all."""
+        if not first or all(change.after is not None for change in files):
+            return files
+        try:
+            backup = self.backups.load(first)
+            small = {self.backups.path_of(entry): entry for entry in backup.held if entry.size < 100}
+            empty = {path: content for path, entry in small.items() if path in {f.path for f in files if f.after is None}
+                     and (content := self.backups.content(entry) or b"").strip() in (b"", b"{}")}
+        except OnigiriError:
+            return files
+        return [replace(f, after=empty.get(f.path)) if f.after is None else f for f in files]
+
+    @staticmethod
+    def _speaks_of_us(path: Path) -> bool:
+        try:
+            return b"onigiri" in (fsio.read_bytes(path) or b"").lower()
+        except OnigiriError:
+            return False
 
     def traces(self) -> bool:
         """Is anything of a theme left, although none is in use? After `undo --force`, say, or if our notes got lost."""
@@ -936,14 +1083,19 @@ class Engine:
         """Take Onigiri out of every config. Themes and backups stay. One config that cannot be cleaned stops no other."""
         with self.lock():
             self._settle()
-            back = self._without_us()
+            return self._as_far_as_possible(self._eject)
 
-            def finish(state: dict[str, Any], done: Done) -> None:
-                self._add_step(state, done)
-                self._note_originals(state, [s for s in back.settings if s.name not in done.refused], done.step)
-                self._settle_originals(state, back, done)
-                if not back.left and not done.refused:
-                    state |= {"theme": "", "look": ""}
+    def _eject(self) -> Outcome:
+        back, first = self._without_us(), None if self.state()["baseline"] else self._first_backup()
+        if first:
+            back.notes += self._settings_nobody_knows(first, "so these settings stay as they are")
 
-            done = self.commit(back.files, back.settings, note="eject", finish=finish, strict=False)
+        def finish(state: dict[str, Any], done: Done) -> None:
+            self._add_step(state, done)
+            self._note_originals(state, [s for s in back.settings if s.name not in done.refused], done.step)
+            self._settle_originals(state, back, done)
+            if not back.left and not done.refused:
+                state |= {"theme": "", "look": ""}
+
+        done = self.commit(back.files, back.settings, note="eject", finish=finish, strict=False)
         return self._outcome(done, back, "Run `onigiri eject` again when that is solved.")

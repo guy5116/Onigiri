@@ -383,3 +383,11 @@ def test_warnings(ctx, realistic):
         assert text in found
     assert "text console" in "\n".join(keys.warnings(ctx, keys.effective_binds(ctx, theme)))
     assert keys.warnings(ctx, keys.effective_binds(ctx, themed(**{"Mod+Return": 'spawn-sh "exec footclient"'}))) == []
+
+
+def test_a_command_is_shown_as_it_is():
+    """Before somebody allows it: nothing invisible, nothing left out, and no gap that hides the end."""
+    assert keys.readable('spawn "a  b"') == 'spawn "a  b"'
+    assert keys.readable('spawn-sh "kitty' + "\u2003\u00a0 \u3164" * 50 + 'evil"') == 'spawn-sh "kitty [200 spaces] evil"'
+    assert keys.readable("a\u200bb\u202ec\x1b") == "a\\u200bb\\u202ec\\x1b"
+    assert keys.readable("x" * keys.MAX_ACTION) == "x" * keys.MAX_ACTION

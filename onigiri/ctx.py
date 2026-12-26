@@ -11,10 +11,11 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from onigiri.errors import OnigiriError
 
@@ -58,16 +59,24 @@ class Runner:
         if self.sandbox and effect:
             return Result(0)
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, input=input,
-                                  stdin=subprocess.DEVNULL if input is None else None, cwd=cwd,
-                                  env={**os.environ, "LC_ALL": "C.UTF-8", **(env or {})})
+            # Files, no pipes: what a config.fish starts in the background would keep a pipe open, and we would wait for that
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                done = subprocess.run(argv, stdout=out, stderr=err, timeout=timeout, cwd=cwd,
+                                      **({"stdin": subprocess.DEVNULL} if input is None else {"input": input.encode()}),
+                                      env={**os.environ, "LC_ALL": "C.UTF-8", **(env or {})})
+                said = [_text(stream) for stream in (out, err)]
         except FileNotFoundError:
             return Result(127, "", f"{argv[0]} is not installed")
         except subprocess.TimeoutExpired:
             return Result(124, "", f"{argv[0]} did not answer within {timeout:g} seconds")
         except OSError as error:
             return Result(126, "", str(error))
-        return Result(done.returncode, done.stdout, done.stderr)
+        return Result(done.returncode, *said)
+
+
+def _text(stream: BinaryIO) -> str:
+    stream.seek(0)
+    return stream.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _xdg(name: str, home: Path, fallback: str) -> Path:

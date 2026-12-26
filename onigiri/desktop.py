@@ -53,6 +53,10 @@ class Provider:
         """The same for values: False if this one could do more than change the look. Such a value is never set."""
         return value is None or bool(_PLAIN.match(value))
 
+    def fit_for_import(self, key: str, value: str | None) -> bool:
+        """Stricter, for values that somebody else chose."""
+        return self.harmless(key, value)
+
     def get(self, keys: Iterable[str]) -> dict[str, str | None]:
         """None: not set. Raises OnigiriError if there is no answer. Ask for many at once: each question starts a program."""
         keys = list(keys)
@@ -65,6 +69,11 @@ class Provider:
     def set(self, values: Mapping[str, str | None]) -> list[str]:
         """Raises OnigiriError if a value did not stick. Returns what the person should know."""
         raise NotImplementedError
+
+    def theirs(self, key: str, now: str | None, ours: Iterable[str | None], before: str | None) -> str | None:
+        """What the setting would say without us. `ours` is what we have set, `before` what was there then. The same as `now`
+        if the person has chosen something else since."""
+        return before if any(alike(now, value) for value in ours) else now
 
     def _check(self, keys: Iterable[str]) -> None:
         for key in keys:
@@ -133,6 +142,10 @@ class FishVars(Provider):
     _PASTED = ("tide_prompt_icon_connection", "tide_pwd_icon", "tide_pwd_icon_home", "tide_pwd_icon_unwritable")
     _CODE = re.compile(r"""['"\\$()\n]""")
     _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # the terminal would obey these at every prompt
+    # Tide runs _tide_item_<name>, and with a slash in it that is a program in the folder you are in
+    _ITEMS = ("tide_left_prompt_items", "tide_right_prompt_items")
+    # Tide pastes this into a regular expression, where (?<PATH>) would set a variable
+    _NUMBERS = ("tide_context_hostname_parts",)
     _MARK = "\0onigiri\0"
 
     def installed(self) -> bool:
@@ -149,8 +162,16 @@ class FishVars(Provider):
             items = json.loads(value) if value is not None else []
         except (ValueError, RecursionError):
             return False
-        return (isinstance(items, list) and all(isinstance(v, str) and not self._CONTROL.search(v) for v in items)
-                and not (key in self._PASTED and any(map(self._CODE.search, items))))
+        if not isinstance(items, list) or not all(isinstance(v, str) for v in items):
+            return False
+        return not (any(map(self._CONTROL.search, items)) or key in self._PASTED and any(map(self._CODE.search, items))
+                    or key in self._ITEMS and any("/" in item for item in items)
+                    or key in self._NUMBERS and not all(re.fullmatch(r"\d{0,9}", item, re.A) for item in items))
+
+    def fit_for_import(self, key: str, value: str | None) -> bool:
+        """Also no "\\e]52;..." spelled out. Tide unescapes the right side of the prompt, and an icon that starts with -e makes
+        echo do it, so the terminal would obey that too. Your own values may have it."""
+        return self.harmless(key, value) and "\\" not in "".join(json.loads(value or "[]"))
 
     @staticmethod
     def quote(text: str) -> str:
@@ -239,11 +260,13 @@ class Noctalia(Provider):
     def _msg(self, *args: str, effect: bool = True) -> str:
         result = self.ctx.runner.run(["noctalia", "msg", *args], effect=effect, timeout=8)
         text = result.out.strip()
-        if not result.ok:
-            raise OnigiriError(f"Noctalia does not answer: {(result.err.strip() or text)[:200]}")
-        if text.lower().startswith("error"):  # that comes with exit code 0
+        # A refusal is an answer too: it comes on stdout, whatever the exit code (1 in version 5.8.0). If nobody is there to
+        # answer, the command says so on stderr.
+        if text.lower().startswith("error"):
             kind = _Unknown if "path not found" in text or "unknown output" in text else OnigiriError
             raise kind(f"Noctalia refused {args[0]}: {text[:200]}")
+        if not result.ok:
+            raise OnigiriError(f"Noctalia does not answer: {(result.err.strip() or text or 'it said nothing')[:200]}")
         return text
 
     def _get(self, keys: list[str]) -> dict[str, str | None]:
@@ -280,9 +303,25 @@ class Noctalia(Provider):
                 each[monitor] = self._msg("wallpaper-get", monitor, effect=False)
             except _Unknown:  # niri also lists screens that are switched off
                 continue
-        if all(path == main for path in each.values()):
+        return self._as_text({"": main, **each})
+
+    @staticmethod
+    def _as_text(pictures: Mapping[str, str]) -> str:
+        main = pictures.get("", "")
+        if all(path == main for path in pictures.values()):
             return main
-        return json.dumps({monitor: path for monitor, path in {"": main, **each}.items() if path}, ensure_ascii=False)
+        return json.dumps({monitor: path for monitor, path in sorted(pictures.items()) if path}, ensure_ascii=False)
+
+    def theirs(self, key: str, now: str | None, ours: Iterable[str | None], before: str | None) -> str | None:
+        """Screens come and go. One that was plugged in since then, or given another picture, keeps it; the others go back."""
+        ours = list(ours)
+        value = super().theirs(key, now, ours, before)
+        if key != "wallpaper" or value != now or not now or not before:
+            return value
+        old, showing, mine = self._pictures(before), self._pictures(now), [self._pictures(v or "") for v in ours]
+        back = {monitor: old.get(monitor, old.get("", path))
+                if any(path == table.get(monitor, table.get("")) for table in mine) else path for monitor, path in showing.items()}
+        return now if back == showing else self._as_text({**old, **back})
 
     def _monitors(self) -> list[str]:
         if not self.ctx.has("niri"):
@@ -310,11 +349,13 @@ class Noctalia(Provider):
         pictures = self._pictures(value)
         for monitor in sorted(pictures):  # the one for all has no name, so it comes first: it overwrites the others
             try:
+                if monitor:  # "wallpaper-set" takes the name of a screen that it does not know for a part of the path
+                    self._msg("wallpaper-get", monitor, effect=False)
                 self._msg("wallpaper-set", *([monitor] if monitor else []), pictures[monitor])
             except _Unknown:
                 if not monitor:
                     raise
-                remarks.append(f"The screen {monitor} is not connected, so its wallpaper stays as it is: {pictures[monitor]}")
+                remarks.append(f"The screen {monitor} is not connected, so it could not get this wallpaper: {pictures[monitor]}")
         return remarks
 
     def set(self, values: Mapping[str, str | None]) -> list[str]:
@@ -357,6 +398,12 @@ class Memory(Provider):
 
     def harmless(self, key: str, value: str | None) -> bool:
         return self.real.harmless(key, value)
+
+    def theirs(self, key: str, now: str | None, ours: Iterable[str | None], before: str | None) -> str | None:
+        return self.real.theirs(key, now, ours, before)
+
+    def fit_for_import(self, key: str, value: str | None) -> bool:
+        return self.real.fit_for_import(key, value)
 
     def _answer(self, keys: Iterable[str]) -> None:
         if self.silent and not self.real.hints.issuperset(keys):

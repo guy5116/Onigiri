@@ -409,3 +409,10 @@ def test_qt_follows_gtk(ctx, installed, monkeypatch):
     installed()
     monkeypatch.setenv("QT_QPA_PLATFORMTHEME", "gtk3")
     assert "follow GTK" in QT.detect(ctx)
+
+
+def test_files_outlives_its_window(ctx, installed):
+    installed("gsettings")
+    assert not gtk.Gtk().reload(ctx, [], [])
+    installed("gsettings", "nautilus")
+    assert "nautilus -q" in gtk.Gtk().reload(ctx, [], [])[0]
