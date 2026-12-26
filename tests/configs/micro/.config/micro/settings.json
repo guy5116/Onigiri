@@ -1,0 +1,10 @@
+{
+    "autosu": true,
+    "colorscheme": "dusk",
+    "ft:markdown": {
+        "colorscheme": "simple",
+        "softwrap": true
+    },
+    "statusformatl": "$(filename) {$(line):$(col)}, \"$(opt:filetype)\"",
+    "tabsize": 4
+}

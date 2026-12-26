@@ -1,0 +1,6 @@
+@import url("tweaks.css");
+@define-color accent_bg_color #7aa2f7;
+
+/* thinner title bars */
+headerbar { min-height: 32px; padding: 0 6px; }
+headerbar button { padding: 2px; }

@@ -1,0 +1,33 @@
+binds {
+    // ─── Programs ───
+    Mod+Return                hotkey-overlay-title="Terminal: <b>kitty</b>" { spawn "kitty"; }
+    Mod+D                     hotkey-overlay-title="Launcher" { spawn-sh "pkill fuzzel || fuzzel --prompt \"> \""; }
+    Mod+ALT+L                 allow-inhibiting=false { spawn "swaylock"; }
+
+    // ─── Sound ───
+    XF86AudioRaiseVolume      allow-when-locked=true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "0.05+"; }
+    XF86AudioLowerVolume      allow-when-locked=true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "0.05-"; }
+
+    // ─── Windows ───
+    Mod+q                     { close-window; }
+    Mod+Left                  { focus-column-left; }
+    Mod+H                     { focus-column-left; }
+    Super+Right               { focus-column-right; }
+    Mod+Shift+Slash           { show-hotkey-overlay; }
+    CTRL+Shift+Mod+Page_Up    { move-workspace-up; }
+
+    Mod+WheelScrollDown       cooldown-ms=150 { focus-workspace-down; }
+    Mod+WheelScrollUp         cooldown-ms=150 { focus-workspace-up; }
+
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+0 { focus-workspace "chat"; }
+    Mod+Minus { set-column-width "-10%"; }
+
+    // the old one, just in case
+    /- Mod+E { spawn "thunar"; }
+
+    Mod+O                     repeat=false { toggle-overview; }
+    Print                     { screenshot show-pointer=false; }
+    Mod+Shift+E               { quit; }
+}

@@ -1,0 +1,9 @@
+# wofi
+show=drun
+width=42%
+height=360
+prompt=Search\#
+allow_images=true
+image_size=24
+insensitive=true
+term=foot

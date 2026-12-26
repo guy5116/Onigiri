@@ -1,0 +1,12 @@
+/* my launcher */
+configuration {
+    modi: "drun,run,window";
+    show-icons: false;
+    icon-theme: "Papirus";
+    drun-display-format: "{name}";
+    display-drun: "apps";
+}
+
+@theme "themes/harbour"
+
+window { width: 34em; }

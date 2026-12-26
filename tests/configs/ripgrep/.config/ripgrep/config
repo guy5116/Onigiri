@@ -1,0 +1,6 @@
+# matches in pink
+--colors=match:fg:235,188,186
+--colors=match:style:bold
+--smart-case
+
+--glob=!node_modules

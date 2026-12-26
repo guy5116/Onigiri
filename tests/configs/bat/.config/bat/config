@@ -1,0 +1,4 @@
+# paging only when needed
+--paging=auto
+--theme="Nord"
+--style=numbers,changes

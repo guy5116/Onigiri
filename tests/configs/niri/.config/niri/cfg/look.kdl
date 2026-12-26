@@ -1,0 +1,63 @@
+layout {
+    gaps 12
+    center-focused-column "never"
+    background-color "transparent"
+
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+
+    focus-ring {
+        off
+    }
+
+    border {
+        on
+        width 2
+        active-gradient from="#7fc8ff" to="#ff9e64" angle=45 relative-to="workspace-view"
+        inactive-color "#505050"
+    }
+
+    struts {}
+}
+
+animations {
+    window-open {
+        duration-ms 200
+        curve "ease-out-quad"
+    }
+}
+
+window-rule {
+    geometry-corner-radius 20
+    clip-to-geometry true
+}
+
+window-rule {
+    match app-id=r#"^org\.example\.Player$"# title="^Picture-in-picture$"
+    match app-id="steam"
+    geometry-corner-radius 0
+    open-floating true
+}
+
+window-rule {
+    match is-active=false
+    exclude app-id="^mpv$"
+    opacity 0.95
+}
+
+window-rule {
+    match app-id="^kitty$"
+    draw-border-with-background false
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
+layer-rule {
+    match namespace="^wallpaper$"
+    place-within-backdrop true
+}

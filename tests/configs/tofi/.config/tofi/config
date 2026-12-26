@@ -1,0 +1,12 @@
+# Harbour
+[style]
+font = "JetBrainsMono Nerd Font"
+font-size = 16
+background-color = #0d1b26
+text-color = #d5e3ec
+selection-color = #7fc8ff
+prompt-text = "apps "
+width = 40%
+height = 420
+; vim: ft=dosini
+drun-launch = true

@@ -1,0 +1,52 @@
+# my terminal
+[general]
+live_config_reload = true
+import = [
+    "~/.config/alacritty/keys.toml",
+    "~/.config/alacritty/harbour.toml", # colours
+]
+
+[env]
+TERM = "xterm-256color"
+
+[window]
+dimensions = { columns = 110, lines = 32 }
+opacity = 0.9   # looks best with blur
+padding.x = 12
+padding.y = 8
+decorations = "None"
+
+[font]
+normal = { family = "JetBrainsMono Nerd Font", style = "Medium" }
+bold = { family = "JetBrainsMono Nerd Font", style = "Bold" }
+size = 12
+
+[colors]
+primary = { background = "#0d1b26", foreground = "#d5e3ec", dim_foreground = "#8aa0b0" }
+draw_bold_text_with_bright_colors = false
+
+  [colors.normal]
+  black = '#16293a'
+  red   = "#ee7d77"
+  green = "#8fd3a5"
+
+[[colors.indexed_colors]]
+index = 16
+color = "#ffb37a"
+
+[cursor]
+style = "Beam"
+unfocused_hollow = true
+
+[selection]
+semantic_escape_chars = ",│`|:\"' ()[]{}<>\t"
+
+[[keyboard.bindings]]
+key = "Return"
+mods = "Control|Shift"
+action = "SpawnNewInstance"
+
+[[keyboard.bindings]]
+key = "L"
+mods = "Control"
+chars = "\f"

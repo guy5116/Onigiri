@@ -1,0 +1,10 @@
+[shell]
+polkit_agent = true
+
+[bar.default]
+position = "bottom"
+radius = 8
+
+[theme]
+source = "custom"
+custom_palette = "Night"

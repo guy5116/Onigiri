@@ -55,3 +55,11 @@ background = "#101014"
 text = "#e8e6e3"
 accent = "#e46767"
 """, "test")
+
+
+def pytest_collection_modifyitems(config, items):
+    """ONIGIRI_SHARD=2/6 runs every sixth test, starting with the third. dev/test uses it to spread slow files."""
+    shard = os.environ.get("ONIGIRI_SHARD")
+    if shard:
+        index, count = map(int, shard.split("/"))
+        items[:] = items[index::count]

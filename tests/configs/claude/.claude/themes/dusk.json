@@ -1,0 +1,5 @@
+{
+  "name": "Dusk",
+  "base": "dark",
+  "overrides": { "claude": "#d98a6a" }
+}

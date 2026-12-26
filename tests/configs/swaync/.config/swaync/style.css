@@ -1,0 +1,10 @@
+@define-color noti-bg rgba(30, 30, 46, 0.9);
+
+* {
+  font-family: "Inter";
+}
+
+.control-center {
+  background: @noti-bg;
+  margin: 12px;
+}

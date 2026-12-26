@@ -1,0 +1,12 @@
+# Harbour
+theme = Nord
+font-family = JetBrainsMono Nerd Font
+font-family = Noto Color Emoji
+font-size = 12
+background = #0d1b26
+palette = 1=#ee7d77
+background-opacity = 0.9
+window-padding-x = 12,8
+window-decoration = none
+shell-integration-features = no-cursor,sudo
+keybind = ctrl+shift+enter=new_split:right

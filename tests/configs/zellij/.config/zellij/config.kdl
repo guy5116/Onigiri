@@ -1,0 +1,11 @@
+keybinds {
+    normal {
+        bind "Alt t" { NewTab; }
+    }
+}
+
+// Choose the theme that is specified in the themes section.
+theme "nord"  // looks fine at night
+// theme "default"
+default_layout "compact"
+pane_frames false

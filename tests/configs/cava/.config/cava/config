@@ -1,0 +1,22 @@
+## Configuration file for CAVA.
+# Remove the ; to change parameters.
+
+[general]
+framerate = 60
+bar_width = 2
+
+[input]
+; method = pipewire
+; source = auto
+
+[color]
+# My colours, from an old wallpaper
+; background = default
+gradient = 1
+gradient_color_1 = '#59cc33'
+gradient_color_2 = '#cccc33'
+gradient_color_3 = '#cc3333'
+; horizontal_gradient = 0
+
+[smoothing]
+noise_reduction = 60

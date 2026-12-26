@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Who may start /usr/lib/onigiri/boot-helper as root: only an administrator, with the password.
+
+  There is one action for each command, told apart by its first word (argv1), so that the window says what is about to happen.
+  Only "status" is remembered for a few minutes. It takes no input and changes nothing.
+-->
+<policyconfig>
+  <vendor>Onigiri</vendor>
+  <vendor_url>https://github.com/guy5116/Onigiri</vendor_url>
+
+  <action id="io.github.guy5116.onigiri.boot">
+    <description>Change the look of the boot menu and the boot splash</description>
+    <message>Onigiri wants to change the look of your boot menu or boot splash</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install</annotate>
+  </action>
+
+  <action id="io.github.guy5116.onigiri.boot-undo">
+    <description>Bring back the boot menu and the boot splash from before Onigiri</description>
+    <message>Onigiri wants to bring back your old boot menu or boot splash</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">undo</annotate>
+  </action>
+
+  <action id="io.github.guy5116.onigiri.boot-restore">
+    <description>Bring back a saved look of the boot menu and the boot splash</description>
+    <message>Onigiri wants to bring back a saved look of your boot menu and boot splash</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">restore</annotate>
+  </action>
+
+  <action id="io.github.guy5116.onigiri.boot-backup">
+    <description>Save the look of the boot menu and the boot splash</description>
+    <message>Onigiri wants to save how your boot menu and boot splash look now</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">backup</annotate>
+  </action>
+
+  <action id="io.github.guy5116.onigiri.boot-check">
+    <description>Check whether a new boot look could be installed</description>
+    <message>Onigiri wants to check whether the new boot look would work here. Nothing is changed</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">check</annotate>
+  </action>
+
+  <action id="io.github.guy5116.onigiri.boot-list">
+    <description>List the saved boot looks</description>
+    <message>Onigiri wants to list the saved looks of your boot menu and boot splash</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">list</annotate>
+  </action>
+
+  <action id="io.github.guy5116.onigiri.boot-status">
+    <description>Look at the boot menu and the boot splash</description>
+    <message>Onigiri wants to look at your boot menu and boot splash. Nothing is changed</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/onigiri/boot-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">status</annotate>
+  </action>
+</policyconfig>

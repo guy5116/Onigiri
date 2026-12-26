@@ -1,0 +1,9 @@
+/* My GTK colours.
+ * "Quotes", { braces } and @import url("nothing"); in a comment must not confuse anybody.
+ */
+@define-color accent_bg_color #7aa2f7;
+@define-color window_bg_color #16161e;
+
+headerbar { min-height: 38px; }
+
+.nautilus-window .sidebar-pane { background: alpha(@window_bg_color, 0.9); }

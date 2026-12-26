@@ -1,0 +1,12 @@
+sort=-time
+layer=overlay
+background-color=#2e3440
+border-color=#88c0d0
+border-radius=6
+default-timeout=5000
+
+[urgency=critical]
+default-timeout=0
+
+[mode=do-not-disturb]
+invisible=1

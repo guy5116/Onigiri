@@ -1,0 +1,4 @@
+{
+	"logo": { "type": "kitty-direct", "source": "~/Pictures/logo.png", "width": 30 },
+	"modules": [ "title", { "type": "os", "keyColor": "38;2;235;188;186" }, "uptime" ]
+}

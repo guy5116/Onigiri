@@ -1,0 +1,4 @@
+set selection-clipboard clipboard
+set default-bg "#222222"
+set recolor true
+map <C-r> recolor

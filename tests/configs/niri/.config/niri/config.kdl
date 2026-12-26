@@ -1,0 +1,18 @@
+// My niri config. Each topic has its own file.
+include "cfg/input.kdl"
+include "./cfg/keybinds.kdl"
+include "cfg/look.kdl"
+include optional=true "cfg/this-machine.kdl"
+
+/- output "eDP-1" {
+    scale 1.5
+}
+
+prefer-no-csd
+screenshot-path "~/Pictures/Screenshots/%Y-%m-%d %H-%M-%S.png"
+
+cursor {
+    xcursor-theme "Bibata-Modern-Ice" // set by hand
+    xcursor-size 24
+    hide-when-typing
+}

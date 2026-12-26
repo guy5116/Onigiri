@@ -1,0 +1,14 @@
+# fetch, the spinning logo
+label_color=95
+separator=─
+box=0
+
+# ── the logo ──
+spin=xy
+speed=0.8
+
+os
+kernel
+custom_Mood=sleepy
+---
+colors

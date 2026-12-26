@@ -1,0 +1,88 @@
+#!/bin/bash
+# Installs the small program that Onigiri uses to change the boot menu and the boot splash. Run it with sudo:
+#
+#   sudo packaging/install-boot-helper               install or update
+#   sudo packaging/install-boot-helper --uninstall   remove
+#
+# It copies two files and does nothing else:
+#
+#   onigiri/boot/helper.py                 to  /usr/lib/onigiri/boot-helper
+#   packaging/io.github.guy5116.onigiri.policy  to  /usr/share/polkit-1/actions/
+#
+# The first runs as root when you change your boot look. Read it before you install it; it is one file on purpose.
+# The second makes sure that this always asks for an administrator's password. Your boot files are not touched here.
+
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin LC_ALL=C.UTF-8
+umask 022
+
+folder=/usr/lib/onigiri
+helper=$folder/boot-helper
+policy=/usr/share/polkit-1/actions/io.github.guy5116.onigiri.policy
+state=/var/lib/onigiri/boot
+
+stop() {
+    printf 'STOPPED: %s\n' "$@" >&2
+    exit 1
+}
+
+# Writes a file next to its final place and swaps it in, so that there is never half a file.
+place() { # source, target, mode
+    install -o root -g root -m "$3" -- "$1" "$2.new"
+    mv -fT -- "$2.new" "$2"
+}
+
+install_helper() {
+    local here source file
+    here=$(dirname -- "$(realpath -- "$0")")
+    source=$(dirname -- "$here")/onigiri/boot/helper.py
+    for file in "$source" "$here/${policy##*/}"; do
+        [[ -f $file && ! -L $file ]] || stop "$file is missing. Run this script from the folder of Onigiri."
+    done
+    [[ -x /usr/bin/python3 ]] || stop "Python is not installed in /usr/bin."
+    [[ -d ${policy%/*} ]] || stop "polkit is not installed. Install the package polkit first."
+
+    # Check exactly what will be installed: a copy only root can change
+    work=$(mktemp -d) # not local: the trap needs it at the very end
+    trap 'rm -rf -- "$work"' EXIT
+    cp -- "$source" "$work/helper"
+    cp -- "$here/${policy##*/}" "$work/policy"
+    /usr/bin/python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$work/helper" 2>/dev/null ||
+        stop "$source is damaged. Nothing was installed."
+    /usr/bin/python3 -I -c 'import sys, xml.etree.ElementTree as x; x.parse(sys.argv[1])' "$work/policy" 2>/dev/null ||
+        stop "${policy##*/} is damaged. Nothing was installed."
+
+    [[ ! -L $folder ]] || stop "$folder is a link. Nothing was installed."
+    install -d -o root -g root -m 755 -- "$folder"
+    place "$work/policy" "$policy" 644 # first, so that the helper is never there without its rules
+    place "$work/helper" "$helper" 755
+    echo "Installed: $helper"
+    echo "Next: onigiri boot check"
+}
+
+uninstall_helper() {
+    if [[ -e $helper ]]; then
+        # Without the helper there is no 'undo'. It has to say clearly that nothing of Onigiri is left
+        "$helper" status </dev/null 2>/dev/null |
+            /usr/bin/python3 -I -c 'import json, sys; r = json.loads(sys.stdin.read().splitlines()[-1])
+sys.exit(not (r["ok"] is True and r["in_place"] == [] and r["interrupted"] is False and r["menu"]["look"] != "unknown"))' 2>/dev/null ||
+            stop "A boot menu or splash from Onigiri may still be in place, and only the helper can take it back." \
+                "Run 'onigiri boot undo' first, then this again."
+    fi
+    rm -f -- "$helper" "$policy"
+    rmdir --ignore-fail-on-non-empty -- "$folder" 2>/dev/null || true
+    echo "Removed: $helper"
+    [[ ! -d $state ]] || echo "Your saved boot looks are still in $state. Delete that folder if you do not need them."
+}
+
+(($# <= 1)) || stop "This takes at most one option: --uninstall"
+case ${1-} in
+    "" | --uninstall) ;;
+    -h | --help)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+        exit 0
+        ;;
+    *) stop "Unknown option: $1" ;;
+esac
+((EUID == 0)) || stop "This has to run as root: sudo $0 $*"
+if [[ ${1-} == --uninstall ]]; then uninstall_helper; else install_helper; fi

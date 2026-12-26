@@ -1,0 +1,7 @@
+daemonize
+show-failed-attempts
+image=~/Pictures/lake.jpg
+scaling=fill
+indicator-radius=90
+color=1e1e2eff
+ring-color=89b4fa

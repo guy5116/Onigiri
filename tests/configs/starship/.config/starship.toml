@@ -1,0 +1,36 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+format = """
+[](accent_soft)\
+$os\
+[](bg:peach fg:accent_soft)\
+$directory\
+palette = "this is part of the prompt, not a setting"
+$character"""
+
+add_newline = false
+palette = "evening" # the warm one
+
+[os]
+disabled = false
+style = "bg:accent_soft fg:text"
+
+[directory]
+style = "bg:peach fg:base"
+truncation_length = 3
+
+[character]
+success_symbol = "[❯](bold green)"
+error_symbol = "[❯](bold red)"
+
+[palettes.evening]
+text = "#e0def4"
+base = "#191724"
+accent_soft = "#ebbcba"
+peach = "#f6c177"
+river = "#31748f"
+gold = "220"
+
+[palettes.day]
+text = "#575279"
+base = "#faf4ed"

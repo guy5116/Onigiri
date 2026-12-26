@@ -1,0 +1,14 @@
+[Colors:View]
+BackgroundNormal=27,30,32
+ForegroundNormal=252,252,252
+
+[Colors:Window]
+BackgroundNormal=42,46,50
+ForegroundNormal=252,252,252
+
+[General]
+ColorScheme=BreezeDark
+TerminalApplication=kitty
+
+[KFileDialog Settings]
+Show hidden files=true

@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Show the splash with the real plymouthd in a virtual machine, including the password question. For developers.
+
+    dev/splash-vm --theme ume --style ring         the theme that Onigiri would install
+    dev/splash-vm --dir /usr/share/plymouth/themes/spinner     any other script or two-step theme
+    dev/splash-vm --menu                           start through the real Limine first: menu, then splash
+    dev/splash-vm --mode shutdown --size 2560x1600
+
+It builds a tiny boot image (busybox, udev, plymouth and the theme) for the kernel that is running, starts it in QEMU, and
+saves photos: splash.png is a sheet of all of them, password.png and message.png are single ones, animation.png moves.
+No root, no network, nothing outside --out and a temporary folder is written, nothing on this computer is started from it.
+"""
+
+import argparse
+import gzip
+import io
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from onigiri.boot import fields, menu, vm  # noqa: E402
+from onigiri.boot.client import Boot  # noqa: E402
+from onigiri.ctx import Ctx  # noqa: E402
+from onigiri.errors import OnigiriError  # noqa: E402
+
+PASSWORD = "onigiri"
+INIT = """#!/bin/busybox ash
+export PATH=/usr/bin:/bin
+mount -t devtmpfs dev /dev
+exec 2>/dev/ttyS0
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs tmpfs /run
+busybox mkdir -p /run/plymouth /run/udev /dev/pts /var/log
+mount -t devpts devpts /dev/pts
+say() { echo "@ $1" > /dev/ttyS0; }
+/usr/lib/systemd/systemd-udevd --daemon --resolve-names=never
+udevadm trigger --type=subsystems --action=add; udevadm trigger --type=devices --action=add; udevadm settle --timeout=5
+/usr/bin/plymouthd --mode=MODE --pid-file=/run/plymouth/pid --attach-to-session --debug-file=/run/debug
+/usr/bin/plymouth show-splash
+say splash
+busybox sleep SECONDS
+if [ MODE = boot ]; then
+  ( /usr/bin/plymouth ask-for-password --prompt="Password for the disk" > /run/answer; printf "\\ndone\\n" >> /run/answer ) &
+  busybox sleep 1
+  say password
+  i=0; while [ $i -lt 80 ] && ! busybox grep -q done /run/answer; do busybox sleep 0.1; i=$((i+1)); done
+  say "answer $(busybox head -n1 /run/answer)"
+  busybox sleep 1
+  /usr/bin/plymouth display-message --text="A message from the system"
+  busybox sleep 1
+  say message
+  busybox sleep 1
+fi
+busybox grep -iE "script.*(error|warning|line)|unexpected|could not" /run/debug | busybox head -n 20 | while read -r line; do say "log $line"; done
+say end
+busybox sleep 100
+"""
+
+
+def libraries(files):
+    """Every shared library that these programs need, with the names they look for."""
+    found = {}
+    out = subprocess.run(["ldd", *map(str, files)], capture_output=True, text=True).stdout
+    for path in re.findall(r"(?:=> |^\s+)(/\S+) \(0x", out, re.M):
+        found["/usr/lib/" + Path(path).name] = Path(path)
+    return found
+
+
+def cpio(entries):
+    """An initramfs in newc format, owned by root. entries: path -> bytes, or a str for a symlink, or None for a folder."""
+    out = io.BytesIO()
+    entries = dict(entries)
+    for path in list(entries):
+        for parent in Path(path).parents:
+            if str(parent) != "/":
+                entries.setdefault(str(parent), None)
+    items = [(p.lstrip("/"), entries[p]) for p in sorted(entries)] + [("TRAILER!!!", b"")]
+    for number, (name, data) in enumerate(items, 1):
+        mode, data = (0o040755, b"") if data is None else (0o120777, data.encode()) if isinstance(data, str) else (0o100755, data)
+        numbers = (number, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0)
+        out.write(b"070701" + b"".join(b"%08X" % n for n in numbers) + name.encode() + b"\0")
+        out.write(b"\0" * (-out.tell() % 4) + data)
+        out.write(b"\0" * (-out.tell() % 4))
+    return gzip.compress(out.getvalue(), 1)
+
+
+def fonts(description):
+    """The same three as mkinitcpio's plymouth hook. Without the monospace one plymouthd crashes in its console viewer."""
+    found = {}
+    for file, key, default, options in (("Plymouth", "Font", "Sans", []), ("Plymouth-monospace", "MonospaceFont", "monospace", []),
+                                        ("Plymouth-monospace-bold", "MonospaceFont", "monospace", ["--bold"])):
+        wanted = re.search(rf"^ *{key} *= *(.*)$", description, re.M)
+        argv = ["/usr/lib/plymouth/plymouth-font-file", *options, wanted[1] if wanted else default]
+        path = subprocess.run(argv, capture_output=True, text=True).stdout.strip()
+        found[f"/usr/share/fonts/{file}.ttf"] = Path(path).read_bytes()
+    return found
+
+
+def initramfs(theme, name, mode, seconds):
+    """theme: file name -> bytes of a plymouth theme folder."""
+    programs = [Path(p) for p in (
+        "/usr/bin/mount", "/usr/bin/plymouthd", "/usr/bin/plymouth", "/usr/bin/udevadm", "/usr/lib/systemd/systemd-udevd",
+        "/usr/lib/plymouth/text.so", "/usr/lib/plymouth/details.so", "/usr/lib/plymouth/label-freetype.so",
+        "/usr/lib/plymouth/script.so", "/usr/lib/plymouth/two-step.so", "/usr/lib/plymouth/renderers/drm.so",
+        "/usr/lib/plymouth/renderers/frame-buffer.so")]
+    busybox = next((p for p in (Path("/usr/lib/initcpio/busybox"), Path("/usr/bin/busybox")) if p.is_file()), None)
+    lacking = [str(p) for p in programs if not p.is_file()] + ([] if busybox else ["busybox (Arch: mkinitcpio-busybox)"])
+    if lacking:
+        raise SystemExit("not installed: " + ", ".join(lacking))
+    files = {str(p): p.read_bytes() for p in programs if not p.is_symlink()}
+    files.update({str(p): os.readlink(p) for p in programs if p.is_symlink()})
+    files.update({target: p.read_bytes() for target, p in libraries([*programs, busybox]).items()})
+    for path in Path("/usr/share/X11/xkb").resolve().rglob("*"):
+        if path.is_file():
+            files["/usr/share/X11/xkb/" + str(path.relative_to(Path("/usr/share/X11/xkb").resolve()))] = path.read_bytes()
+    for rule in ("50-udev-default.rules", "60-drm.rules", "60-input-id.rules", "60-evdev.rules", "70-mouse.rules", "71-seat.rules"):
+        path = Path("/usr/lib/udev/rules.d") / rule
+        if path.is_file():
+            files[str(path)] = path.read_bytes()
+    files.update(fonts(theme.get(f"{name}.plymouth", b"").decode()))
+    files["/usr/share/plymouth/themes/text/text.plymouth"] = Path("/usr/share/plymouth/themes/text/text.plymouth").read_bytes()
+    files["/usr/share/plymouth/plymouthd.defaults"] = f"[Daemon]\nTheme={name}\nShowDelay=0\nDeviceTimeout=8\n".encode()
+    files.update({f"/usr/share/plymouth/themes/{name}/{file}": data for file, data in theme.items()})
+    files["/bin/busybox"] = busybox.read_bytes()
+    files["/init"] = INIT.replace("MODE", mode).replace("SECONDS", str(seconds)).encode()
+    files["/etc/passwd"] = b"root:x:0:0:root:/:/bin/busybox\n"
+    files["/etc/group"] = b"root:x:0:\ntty:x:5:\ninput:x:97:\nvideo:x:985:\nrender:x:989:\n"
+    files.update({"/lib": "usr/lib", "/lib64": "usr/lib", "/usr/lib64": "lib", "/sbin": "usr/bin"})
+    files.update({folder: None for folder in ("/proc", "/sys", "/dev", "/run", "/tmp", "/var/log")})
+    return cpio(files)
+
+
+def theme_of(args, ctx):
+    from onigiri import schema
+    from onigiri.theme import Library
+
+    known = schema.fields()
+    for field in fields.BOOT_FIELDS:
+        known.setdefault(field.key, field)
+    theme = Library(ctx).load(args.theme)
+    changes = {"boot.splash_style": args.style, "boot.splash_title": args.title, "boot.splash_progress": args.progress or None}
+    return theme.with_values({key: value for key, value in changes.items() if value is not None})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--theme", default="ume", help="an Onigiri theme")
+    parser.add_argument("--style", choices=fields.SPLASH_STYLES)
+    parser.add_argument("--title")
+    parser.add_argument("--progress", action="store_true")
+    parser.add_argument("--dir", type=Path, help="a plymouth theme folder instead")
+    parser.add_argument("--mode", choices=("boot", "shutdown"), default="boot")
+    parser.add_argument("--menu", action="store_true", help="start through Limine with the theme's menu")
+    parser.add_argument("--size", default="1920x1080")
+    parser.add_argument("--seconds", type=float, default=4, help="how long the splash runs before the password question")
+    parser.add_argument("--out", type=Path, help="where the photos go (default: a new folder in /tmp)")
+    args = parser.parse_args()
+    ctx = Ctx.from_env()
+    reason = vm.missing(ctx)
+    if reason:
+        raise SystemExit(reason)
+    kernel = Path(f"/usr/lib/modules/{platform.release()}/vmlinuz")
+    if not kernel.is_file():
+        raise SystemExit(f"{kernel} is missing (after a kernel update: restart first)")
+    width, height = (int(n) for n in args.size.split("x"))
+    size = (width // 8 * 8, height)  # QEMU's graphics card garbles other widths
+    args.out = args.out or Path(tempfile.mkdtemp(prefix="onigiri-splash-"))
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    if args.dir:
+        name, theme = args.dir.name, {p.name: p.read_bytes() for p in args.dir.iterdir() if p.is_file()}
+    else:
+        from onigiri.boot import helper
+
+        request = Boot(ctx).build(theme_of(args, ctx), ["splash"])  # through the helper's own checks and template
+        name, theme = Path(helper.THEME).name, helper.splash_theme(request["splash"])
+    with tempfile.TemporaryDirectory(prefix="onigiri-vm-") as folder:
+        folder = Path(folder)
+        code, variables = vm.firmware()
+        shutil.copyfile(variables, folder / "vars.fd")
+        esp = folder / "esp"
+        (esp / "EFI/BOOT").mkdir(parents=True)
+        cmdline = ("quiet splash loglevel=3 vt.global_cursor_default=0 console=tty0 plymouth.ignore-serial-consoles "
+                   "plymouth.use-simpledrm=1")
+        image = initramfs(theme, name, args.mode, args.seconds)
+        print(f"boot image: {len(image) >> 20} MB, of that theme {sum(map(len, theme.values())) >> 10} KB")
+        argv = vm.command(code, folder / "vars.fd", esp, size)
+        argv[argv.index("-m") + 1] = "1024"
+        argv += ["-serial", f"file:{folder / 'serial'}"]
+        if args.menu:
+            look = menu.build(theme_of(args, ctx), size)
+            (esp / "vmlinuz").write_bytes(kernel.read_bytes())
+            (esp / "initrd").write_bytes(image)
+            (esp / "wallpaper.png").write_bytes(look["files"]["wallpaper.png"])
+            (esp / "font.f16").write_bytes(look["files"]["font.f16"])
+            shutil.copyfile(vm.LIMINE, esp / "EFI/BOOT/BOOTX64.EFI")
+            text = vm.configuration(look, {"wallpaper.png": "/wallpaper.png", "font.f16": "/font.f16"}, size)
+            real = f"protocol: linux\n    path: boot():/vmlinuz\n    module_path: boot():/initrd\n    cmdline: {cmdline}"
+            (esp / "limine.conf").write_text(text.replace("timeout: 5", "timeout: 2").replace(vm._NOTHING.format("    "), real, 1))
+        else:
+            (folder / "initrd").write_bytes(image)
+            argv[argv.index("virtio-blk-pci,drive=esp,bootindex=0")] = "virtio-blk-pci,drive=esp"  # the kernel comes first
+            argv += ["-kernel", str(kernel), "-initrd", str(folder / "initrd"), "-append", cmdline]
+        film(argv, folder, args)
+
+
+def film(argv, folder, args):
+    from PIL import Image
+
+    last, shown, words, typed, message = None, [], [], False, False
+    serial = folder / "serial"
+    start = time.monotonic()
+    with vm.Machine(argv, 60, folder / "log") as machine:
+        while time.monotonic() - start < 55:
+            photo = machine.photo(folder)
+            if last is None or last.size != photo.size or last.tobytes() != photo.tobytes():
+                shown.append((time.monotonic() - start, photo.resize((640, 360))))
+                last = photo
+            time.sleep(0.03)
+            said = serial.read_text("utf-8", "replace") if serial.exists() else ""
+            words = [line[2:] for line in said.splitlines() if line.startswith("@ ")]
+            if "password" in words and not typed:
+                for key in PASSWORD:
+                    machine.ask("send-key", keys=[{"type": "qcode", "data": key}])
+                    time.sleep(0.06)
+                time.sleep(0.3)
+                machine.photo(folder).save(args.out / "password.png")
+                machine.ask("send-key", keys=[{"type": "qcode", "data": "ret"}])
+                typed = True
+            if "message" in words and not message:
+                photo.save(args.out / "message.png")
+                message = True
+            if "end" in words or len(shown) > 2000:
+                break
+        console = serial.read_text("utf-8", "replace") if serial.exists() else ""
+    print("the machine says:", *(words or ["nothing", console[-1500:]]), sep="\n  ")
+    if args.mode == "boot" and f"answer {PASSWORD}" not in words:
+        print("THE PASSWORD DID NOT ARRIVE")
+    print(f"{len(shown)} different pictures in {time.monotonic() - start:.1f} s")
+    last.save(args.out / "last.png")
+    picked = shown[:: max(1, len(shown) // 40)][:42]
+    sheet = Image.new("RGB", (6 * 324, -(-len(picked) // 6) * 184), "#444")
+    for i, (_, photo) in enumerate(picked):
+        sheet.paste(photo.resize((320, 180)), (i % 6 * 324, i // 6 * 184))
+    sheet.save(args.out / "splash.png")
+    small = [photo for _, photo in shown]
+    small[0].save(args.out / "animation.png", save_all=True, append_images=small[1:], duration=60)
+    print("look at", args.out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except OnigiriError as error:
+        raise SystemExit(f"{error.message}\n{error.hint}")

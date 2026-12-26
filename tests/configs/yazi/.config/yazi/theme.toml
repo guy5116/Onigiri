@@ -1,0 +1,11 @@
+# Everything below the flavor overrides it
+
+[flavor]
+dark = "dusk"   # at night
+light = 'dusk'
+
+[mgr]
+border_symbol = "│"
+
+[status]
+perm_type = { fg = "#8a86a0" }

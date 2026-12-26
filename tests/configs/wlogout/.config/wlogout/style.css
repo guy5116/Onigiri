@@ -1,0 +1,12 @@
+window {
+  background-color: rgba(20, 20, 30, 0.8);
+}
+
+button {
+  margin: 8px;
+  border-radius: 16px;
+}
+
+#lock {
+  background-image: url("icons/lock.png");
+}

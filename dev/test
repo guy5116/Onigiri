@@ -1,0 +1,31 @@
+#!/bin/bash
+# Run every test, spread over several processes. Same tests as `python3 -m pytest`, only sooner.
+#   dev/test                 everything
+#   dev/test niri keys       only tests/test_niri.py and tests/test_keys.py
+#   JOBS=3 dev/test          fewer processes at once (default: half the processor cores)
+set -uo pipefail
+cd "$(dirname "$0")/.."
+jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
+declare -A shards=([tests/test_boot_client.py]=8 [tests/test_boot_helper.py]=4)      # slow files, run in this many parts
+logs=$(mktemp -d); trap 'rm -rf "${logs:?}"' EXIT
+if [ $# -gt 0 ]; then files=("${@/#/tests/test_}"); files=("${files[@]/%/.py}"); else files=(tests/test_*.py); fi
+
+one() { # file, shard "i/n", log folder: one summary line, and the details only if something failed
+  local name start code log; name=$(basename "$1" .py)-${2//\//of}; log=$3/$name; start=$(date +%s%N)
+  ONIGIRI_SHARD=$2 python3 -m pytest -p no:cacheprovider --durations=3 --basetemp="$log.tmp" --junitxml="$log.xml" "$1" > "$log.log" 2>&1; code=$?
+  printf '%5s ms  %-26s %s\n' "$(( ($(date +%s%N) - start) / 1000000 ))" "$name" "$(tail -n1 "$log.log")"
+  [ $code = 0 ] || { touch "$3/failed"; grep -vE '^[.sFEx]+ +\[' "$log.log" | tail -n 60; }
+  [ -z "${SLOWEST:-}" ] || grep -E '^[0-9.]+s (call|setup)' "$log.log"
+}
+export -f one
+# slow ones first, so that they do not end up last and alone
+{ for f in "${!shards[@]}"; do [[ " ${files[*]} " != *" $f "* ]] || for ((i = 0; i < shards[$f]; i++)); do printf '%s\0%s\0' "$f" "$i/${shards[$f]}"; done; done
+  for f in "${files[@]}"; do [ -n "${shards[$f]:-}" ] || printf '%s\0%s\0' "$f" 0/1; done
+} | xargs -0 -n 2 -P "$jobs" bash -c 'one "$1" "$2" "$0"' "$logs"
+
+# Splitting must not lose tests: what ran has to be what pytest finds
+ran=$(cat "$logs"/*.xml 2>/dev/null | grep -o '<testcase ' | wc -l)
+[ ! -e "$logs/failed" ] || { echo "FAILED"; exit 1; }
+total=$(env -u ONIGIRI_SHARD python3 -m pytest -p no:cacheprovider --collect-only "${files[@]}" -o addopts= 2>/dev/null | sed -nE 's/^=* ?([0-9]+) tests? collected.*/\1/p')
+[ "$ran" = "$total" ] || { echo "FAILED: $ran tests ran, but there are ${total:-?}"; exit 1; }
+echo "all $ran tests ran, none failed"

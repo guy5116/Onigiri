@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status:*)",
+      "Read(~/notes/**)"
+    ],
+    "defaultMode": "default"
+  },
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "printf '{\"theme\": \"x\"}\\a'" } ] }
+    ]
+  },
+  "spinnerVerbs": { "mode": "append", "verbs": ["Brewing", "Pouring tea"] },
+  "statusLine": {
+    "type": "command",
+    "command": "python3 ~/.claude/line.py",
+    "theme": "not this one"
+  },
+  "theme": "custom:dusk"
+}

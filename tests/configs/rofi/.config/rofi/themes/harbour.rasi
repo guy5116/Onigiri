@@ -1,0 +1,17 @@
+* {
+    font: "JetBrainsMono Nerd Font 13";
+    ink: #0d1b26;
+    paper: #d5e3ec;
+    sea: #7fc8ff;
+    background-color: @ink;
+    text-color: @paper;
+}
+window { border: 2px; border-color: @sea; padding: 16px; border-radius: 6px; }
+inputbar { children: [ prompt, entry ]; spacing: 12px; padding: 0 0 12px; }
+prompt { text-color: @sea; }
+listview { lines: 8; columns: 1; spacing: 6px; }
+element { padding: 6px 10px; border-radius: 4px; }
+element normal.normal { background-color: @ink; text-color: @paper; }
+element alternate.normal { background-color: #101f2b; text-color: @paper; }
+element selected.normal { background-color: @sea; text-color: @ink; }
+element-text { background-color: inherit; text-color: inherit; }

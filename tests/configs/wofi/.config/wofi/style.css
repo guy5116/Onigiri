@@ -1,0 +1,16 @@
+@define-color ink #0d1b26;
+
+* { font-family: "JetBrains Mono"; font-size: 14px; }
+
+window {
+  margin: 0;
+  border: 2px solid #7fc8ff;
+  background-color: @ink;
+}
+
+/* the search field */
+#input { margin: 8px; border: none; color: #d5e3ec; background-color: #16293a; }
+#outer-box { margin: 6px; background-color: @ink; }
+#entry { padding: 6px; }
+#entry:selected { background-color: #7fc8ff; }
+#text:selected { color: #0d1b26; }
