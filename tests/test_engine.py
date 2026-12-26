@@ -1,0 +1,291 @@
+"""The promises that matter most: all or nothing, exact undo, nobody else's edits lost."""
+
+import json
+
+import pytest
+
+from onigiri import backup as b
+from onigiri import engine as e
+from onigiri import fsio
+from onigiri import targets as registry
+from onigiri.errors import ApplyError, BackupError, ConflictError, OnigiriError, TargetError
+from onigiri.targets.base import Problem, Sources, Target
+
+
+class Fake(Target):
+    id, name, section = "fake", "Fake", "terminal"
+
+    def __init__(self):
+        self.problem = None
+        self.reloaded = 0
+
+    def detect(self, ctx):
+        return None
+
+    def render(self, theme, stage):
+        base = stage.ctx.config / "fake"
+        stage.set_block(base / "main.conf", "colors", "include onigiri.conf", comment="#")
+        stage.write(base / "onigiri.conf", f"accent {theme['colors.accent']}\n")
+        stage.set_setting("gsettings", "org.gnome.desktop.interface cursor-size", "30")
+
+    def check(self, theme, stage):
+        return [self.problem] if self.problem else []
+
+    def reload(self, ctx, files, settings):
+        self.reloaded += 1
+        return []
+
+    def eject(self, stage):
+        stage.remove_block(stage.ctx.config / "fake/main.conf", "colors")
+        stage.delete(stage.ctx.config / "fake/onigiri.conf")
+
+    def sources(self, ctx):
+        return Sources([ctx.config / "fake"], [("gsettings", "org.gnome.desktop.interface cursor-size")])
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    target = Fake()
+    monkeypatch.setattr(registry, "all_targets", lambda: (target,))
+    monkeypatch.setattr(e, "all_targets", lambda: (target,))
+    return target
+
+
+@pytest.fixture
+def engine(ctx, fake):
+    (ctx.config / "fake").mkdir()
+    (ctx.config / "fake/main.conf").write_text("font 12\n# my comment")
+    ctx.providers["gsettings"].values["org.gnome.desktop.interface cursor-size"] = "48"
+    return e.Engine(ctx)
+
+
+def tree(ctx):
+    return {str(p.relative_to(ctx.config)): p.read_bytes() for p in ctx.config.rglob("*") if p.is_file()}
+
+
+def test_apply_then_undo_is_exact(ctx, engine, fake, theme):
+    before = tree(ctx)
+    outcome = engine.apply(engine.plan(theme))
+    assert (outcome.files, outcome.settings) == (2, 1) and fake.reloaded == 1
+    text = (ctx.config / "fake/main.conf").read_text()
+    assert text.startswith("font 12\n# my comment\n") and "include onigiri.conf" in text
+    assert engine.state()["theme"] == "test"
+    assert engine.plan(theme).empty  # a second apply has nothing to do
+    engine.undo()
+    assert tree(ctx) == before
+    assert ctx.providers["gsettings"].values["org.gnome.desktop.interface cursor-size"] == "48"
+    assert engine.state()["theme"] == ""
+    with pytest.raises(OnigiriError):
+        engine.undo()
+
+
+def test_planning_changes_nothing(ctx, engine, theme):
+    before = tree(ctx)
+    engine.plan(theme)
+    assert tree(ctx) == before
+
+
+def test_first_apply_keeps_a_baseline(ctx, engine, theme):
+    engine.apply(engine.plan(theme))
+    baseline = engine.backups.load(engine.state()["baseline"])
+    assert baseline.kind == "manual" and any(x.path == "fake/main.conf" for x in baseline.entries)
+
+
+def test_a_failed_check_stops_everything(ctx, engine, fake, theme):
+    before = tree(ctx)
+    fake.problem = Problem("fake", "nonsense in line 1")
+    with pytest.raises(ApplyError):
+        engine.apply(engine.plan(theme))
+    assert tree(ctx) == before
+
+
+def test_a_render_error_is_a_problem_not_a_crash(engine, fake, theme, monkeypatch):
+    monkeypatch.setattr(fake, "render", lambda *a: (_ for _ in ()).throw(TargetError("cannot")))
+    assert engine.plan(theme).fatal
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_write_failure_puts_everything_back(ctx, engine, theme, monkeypatch, nth):
+    before, plan = tree(ctx), engine.plan(theme)
+    engine._baseline(plan)
+    real, count = fsio.atomic_write, 0
+
+    def flaky(path, data, mode=None):
+        nonlocal count
+        if path.is_relative_to(ctx.config):
+            count += 1
+            if count == nth:
+                raise OSError(28, "No space left on device")
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fsio, "atomic_write", flaky)
+    with pytest.raises(ApplyError, match="put back"):
+        engine.apply(plan)
+    assert tree(ctx) == before and not engine.interrupted()
+
+
+def test_setting_failure_puts_files_back(ctx, engine, theme):
+    before = tree(ctx)
+    ctx.providers["gsettings"].fail_on.add("org.gnome.desktop.interface cursor-size")
+    plan = engine.plan(theme)
+    with pytest.raises(ApplyError):
+        engine.apply(plan)
+    assert tree(ctx) == before
+
+
+@pytest.mark.parametrize("after_writes", [0, 1, 2])
+def test_power_cut(ctx, engine, theme, monkeypatch, after_writes):
+    """The process dies between two writes: nothing in Python gets to clean up."""
+    before, plan = tree(ctx), engine.plan(theme)
+    real, count = fsio.atomic_write, 0
+
+    class Dead(BaseException):
+        pass
+
+    def dying(path, data, mode=None):
+        nonlocal count
+        if path.is_relative_to(ctx.config):
+            if count == after_writes:
+                raise Dead
+            count += 1
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fsio, "atomic_write", dying)
+    monkeypatch.setattr(engine, "_put_back", lambda *a: (_ for _ in ()).throw(Dead()))
+    if after_writes == 2:
+        monkeypatch.setattr(ctx.providers["gsettings"], "set", lambda v: (_ for _ in ()).throw(Dead()))
+    with pytest.raises(Dead):
+        engine.apply(plan)
+    monkeypatch.undo()
+    fresh = e.Engine(ctx)
+    assert fresh.interrupted()
+    with fresh.lock():
+        assert "cut off" in fresh.recover()
+    assert tree(ctx) == before and not fresh.interrupted()
+
+
+def test_edit_between_plan_and_apply(ctx, engine, theme):
+    plan = engine.plan(theme)
+    (ctx.config / "fake/main.conf").write_text("edited meanwhile\n")
+    with pytest.raises(ConflictError):
+        engine.apply(plan)
+    assert (ctx.config / "fake/main.conf").read_text() == "edited meanwhile\n"
+    assert not (ctx.config / "fake/onigiri.conf").exists()
+
+
+def test_undo_refuses_to_lose_edits(ctx, engine, theme):
+    engine.apply(engine.plan(theme))
+    path = ctx.config / "fake/main.conf"
+    path.write_text(path.read_text() + "added later\n")
+    with pytest.raises(ConflictError, match="edited since"):
+        engine.undo()
+    engine.undo(force=True)
+    assert path.read_text() == "font 12\n# my comment"
+    kept = [x for backup in engine.backups.list() for x in backup.entries if x.path == "fake/main.conf"]
+    assert any(b"added later" in (engine.backups.content(x) or b"") for x in kept)
+
+
+def test_symlinked_config_stays_a_link(ctx, engine, theme, tmp_path):
+    repo = tmp_path / "home/dotfiles"
+    repo.mkdir()
+    path = ctx.config / "fake/main.conf"
+    path.rename(repo / "main.conf")
+    path.symlink_to(repo / "main.conf")
+    engine.apply(engine.plan(theme))
+    assert path.is_symlink() and "onigiri" in (repo / "main.conf").read_text()
+    engine.undo()
+    assert path.is_symlink() and (repo / "main.conf").read_text() == "font 12\n# my comment"
+
+
+def test_damaged_marks_are_not_guessed_at(ctx, engine, theme):
+    engine.apply(engine.plan(theme))
+    path = ctx.config / "fake/main.conf"
+    path.write_text(path.read_text().replace("# <<< onigiri colors\n", ""))
+    assert "damaged" in engine.plan(theme).fatal[0].message
+
+
+def test_eject(ctx, engine, theme):
+    engine.apply(engine.plan(theme))
+    engine.eject()
+    assert tree(ctx) == {"fake/main.conf": b"font 12\n# my comment\n"}
+
+
+def test_backup_and_restore(ctx, engine, theme):
+    made = engine.backup_now("before playing")
+    before = tree(ctx)
+    engine.apply(engine.plan(theme))
+    files, settings = engine.restore(made.id)
+    engine.commit_restore(made.id, files, settings)
+    assert (ctx.config / "fake/main.conf").read_bytes() == before["fake/main.conf"]
+    engine.undo()  # a restore can be undone too
+    assert "include onigiri.conf" in (ctx.config / "fake/main.conf").read_text()
+
+
+def test_backups_leave_secrets_alone(ctx, engine):
+    for name in (".credentials.json", "fish_variables", "server.key", "id_ed25519", "history.jsonl"):
+        (ctx.config / "fake" / name).write_text("secret")
+    made = engine.backup_now()
+    assert [x.path for x in made.entries if x.path.startswith("fake/")] == ["fake/main.conf"]
+    assert (engine.backups.dir.stat().st_mode & 0o777) == 0o700
+
+
+def test_export_import(ctx, engine, tmp_path):
+    made = engine.backup_now("x")
+    archive = engine.backups.export(made.id, tmp_path)
+    assert archive.stat().st_mode & 0o077 == 0
+    again = engine.backups.import_(archive)
+    assert again.id != made.id and again.entries == made.entries and again.kind == "imported"
+
+
+def _tamper(engine, made, change):
+    path = engine.backups.dir / made.id / "manifest.json"
+    raw = json.loads(path.read_text())
+    change(raw)
+    path.write_text(json.dumps(raw))
+
+
+@pytest.mark.parametrize("root, where", [("home", ".ssh/authorized_keys"), ("home", "../../etc/passwd"), ("config", "/etc/passwd"),
+                                         ("home", ".bashrc"), ("config", "autostart/evil.desktop"), ("config", "fake/id_rsa"),
+                                         ("nowhere", "x"), ("config", "fake/../autostart/evil.desktop")])
+def test_a_backup_cannot_write_elsewhere(engine, root, where):
+    made = engine.backup_now()
+    _tamper(engine, made, lambda raw: raw["files"][0].__setitem__(slice(0, 2), [root, where]))
+    with pytest.raises(BackupError):
+        engine.restore(made.id)
+
+
+def test_a_damaged_backup_is_noticed(engine):
+    made = engine.backup_now()
+    entry = next(x for x in made.entries if x.sha256)
+    engine.backups._object(entry.sha256).write_bytes(b"flipped")
+    with pytest.raises(BackupError, match="damaged"):
+        engine.restore(made.id)
+    assert engine.backups.damaged()
+
+
+def test_a_backup_cannot_set_foreign_settings(engine):
+    made = engine.backup_now()
+    _tamper(engine, made, lambda raw: raw["settings"].append(["gsettings", "org.gnome.desktop.lockdown disable-lock-screen", "true"]))
+    with pytest.raises(BackupError):
+        engine.restore(made.id)
+
+
+def test_pruning_keeps_manual_backups_and_shared_contents(ctx, engine):
+    manual = engine.backup_now("mine")
+    for i in range(5):
+        (ctx.config / "fake/main.conf").write_text(f"version {i}")
+        engine.backups.create([ctx.config / "fake/main.conf"], kind="auto")
+    assert engine.backups.prune(2) == 3
+    assert engine.backups.load(manual.id) and not engine.backups.damaged()
+
+
+def test_only_one_at_a_time(ctx, engine):
+    with engine.lock():
+        with pytest.raises(ConflictError):
+            with fsio.lock(ctx.own_state / "lock", wait=0.1):
+                pass
+
+
+def test_the_sandbox_does_not_run_commands_with_effects(ctx, tmp_path):
+    assert ctx.runner.run(["touch", str(tmp_path / "x")]).ok
+    assert not (tmp_path / "x").exists()

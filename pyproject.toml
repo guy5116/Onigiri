@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onigiri-rice"
+version = "0.1.0"
+description = "One theme for your whole niri desktop: wallpaper, terminal, prompt, launcher, borders, hotkeys, boot menu and more. GUI and CLI."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+images = ["pillow>=10"]
+gui = ["PyGObject>=3.48"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+onigiri = "onigiri.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["onigiri*"]
+
+[tool.setuptools.package-data]
+onigiri = ["data/**/*", "boot/assets/**/*", "gui/*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

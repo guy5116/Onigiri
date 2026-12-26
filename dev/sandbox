@@ -1,0 +1,27 @@
+#!/bin/bash
+# Run Onigiri against a throwaway copy of your real configs. Nothing outside the copy is changed: no reloads, no
+# gsettings, no Noctalia, no signals.
+#   dev/sandbox apply ume --dry-run
+#   dev/sandbox --fresh apply ume      start again from a new copy
+#   dev/sandbox --shell                look around in there
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+box=${ONIGIRI_BOX:-${XDG_RUNTIME_DIR:-/tmp}/onigiri-sandbox}
+real_config=${XDG_CONFIG_HOME:-$HOME/.config}
+if [ "${1:-}" = --fresh ]; then rm -rf "${box:?}"; shift; fi
+if [ ! -d "$box/.config" ]; then
+  mkdir -p -m 700 "$box"; mkdir -p "$box/.config" "$box/.claude"
+  for app in niri kitty alacritty foot ghostty fish fastfetch fetch gtk-3.0 gtk-4.0 btop cava yazi micro nvim noctalia fuzzel rofi \
+             wofi mako dunst waybar swaync starship.toml ripgrep tmux onigiri; do
+    [ -e "$real_config/$app" ] || continue
+    cp -rL "$real_config/$app" "$box/.config/" 2>/dev/null || true
+  done
+  rm -f "$box/.config/fish/fish_variables"*
+  cp -r "$HOME/.claude/themes" "$box/.claude/" 2>/dev/null || true
+  cp "$HOME/.claude/settings.json" "$box/.claude/" 2>/dev/null || true
+fi
+export HOME=$box XDG_CONFIG_HOME=$box/.config XDG_DATA_HOME=$box/.local/share XDG_STATE_HOME=$box/.local/state \
+       XDG_CACHE_HOME=$box/.cache ONIGIRI_SANDBOX=1 PYTHONPATH=$here
+unset CLAUDE_CONFIG_DIR NIRI_CONFIG
+if [ "${1:-}" = --shell ]; then cd "$box"; exec bash; fi
+exec python3 -m onigiri "$@"
