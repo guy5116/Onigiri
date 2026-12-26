@@ -133,7 +133,8 @@ class Machine(h.System):
                  f"usr/lib/modules/{version}/kernel/dm-mod.ko.zst"]
         names += [f"{h.THEMES[1:]}/{theme}/{name}" for name in self.names(f"{h.THEMES}/{theme}")]
         names += [path[1:] for path in h.LIMITS.values() if "switch-root" in path and self.is_file(path)]
-        return f"IMAGE\nbuild {self.builds} {random.random()}\n{'\n'.join(names)}\nEND".encode()
+        packed = "\n".join(names)
+        return f"IMAGE\nbuild {self.builds} {random.random()}\n{packed}\nEND".encode()
 
     def tool_mkinitcpio(self, *args):
         Path(args[args.index("--generate") + 1]).write_bytes(self.image(args[args.index("--kernel") + 1]))

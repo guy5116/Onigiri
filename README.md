@@ -1,6 +1,24 @@
 # Onigiri
 
+[![tests](https://github.com/guy5116/Onigiri/actions/workflows/test.yml/badge.svg)](https://github.com/guy5116/Onigiri/actions/workflows/test.yml)
+
 One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited in a window or in the terminal.
+
+## Progress
+
+**Being built, not ready for daily use.** Updated on 26 December 2026.
+
+| | Part | Where it stands |
+| --- | --- | --- |
+| ✅ | Engine: preview, apply, undo, backups at any time | works in tests |
+| ✅ | Terminal commands | work in tests |
+| ✅ | Window: themes, colours, hotkeys, boot, backups | built, see the pictures |
+| ✅ | 13 themes, about 40 programs | done |
+| 🔧 | Repairs after the first review: engine, themes, window | in work |
+| 🔧 | Boot menu and splash | two serious faults found, repairs being tested. **Do not install this part yet** |
+| ⬜ | First try on a real desktop and a real start | not begun |
+
+Want to look? `dev/sandbox gui` opens the window on a throwaway copy of your settings.
 
 ![The editor](docs/images/themes.png)
 
