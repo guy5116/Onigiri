@@ -1184,7 +1184,8 @@ class Report:
     failed: list[str] = field(default_factory=list)  # a normal entry would not start
     warned: list[str] = field(default_factory=list)  # old snapshots
     good: list[str] = field(default_factory=list)  # titles
-    elsewhere: bool = False  # some normal entries point to another partition, which is not looked at
+    elsewhere: bool = False  # some normal entries point to another partition
+    unchecked: bool = False  # and it is not mounted, so nobody has looked at them
     damaged: set[str] = field(default_factory=set)  # files behind the failures
 
 
@@ -1194,6 +1195,7 @@ class BootFiles:
     def __init__(self, system: System, esp: str):
         self.sys, self.esp = system, esp
         self._images: dict[str, bool] = {}  # checksum -> can be read as a boot image
+        self._places: dict[str, str | None] = {}  # partition as limine.conf names it -> where it is mounted
 
     def look_into(self, path: str) -> tuple[str, bytes] | None:
         """Checksum and beginning of a file, None if there is none."""
@@ -1224,6 +1226,26 @@ class BootFiles:
             self._images[checksum] = listed is not None and "init" in listed
         return "" if self._images[checksum] else "cannot be read as a boot image"
 
+    def _mounted(self, partition: str) -> str | None:
+        """Where the partition of a path in limine.conf is mounted: boot(), or uuid(...) if /boot is one of its own."""
+        if partition.lower() == "boot()":
+            return self.esp
+        if partition not in self._places:
+            match = re.fullmatch(r"[gu]uid\(([0-9a-f-]{36})\)", partition.lower())
+            found = self.sys.run("findmnt", "-nro", "TARGET", "-S", f"PARTUUID={match[1]}") if match else None
+            place = found.out.split("\n")[0].strip() if found and found.ok else ""
+            self._places[partition] = place if place.startswith("/") else None
+        return self._places[partition]
+
+    def enroll_again(self) -> bool:
+        """After limine.conf went back to what it was: a checksum of it inside Limine has to follow. Does it fit in the end?"""
+        with contextlib.suppress(OSError):
+            conf = self.sys.read(f"{self.esp}/limine.conf") or b""
+            # The tool also signs Limine for Secure Boot, so it has to end well
+            return not self.not_enrolled(conf) or (self.sys.run("limine-enroll-config", timeout=120).ok
+                                                   and not self.not_enrolled(conf))
+        return False
+
     def not_enrolled(self, conf: bytes) -> list[str]:
         """Copies of Limine that carry the checksum of another limine.conf. They stop before they show any menu."""
         return [path for path, checksum in enrolled_checksums(self.sys, self.esp).items()
@@ -1237,12 +1259,16 @@ class BootFiles:
         for entry in read_entries(conf):
             if not entry.snapshot:
                 titles.setdefault(entry.title, False)
-            value = entry.value.removeprefix("$")
-            if entry.key.endswith("path") and value.startswith("boot():/") and (snapshots or not entry.snapshot):
-                name, _, checksum = value.removeprefix("boot():").partition("#")
-                wanted.setdefault(self.esp.rstrip("/") + name, []).append((entry, checksum.lower()))
-            elif entry.key.endswith("path") and not entry.snapshot:
+            if not entry.key.endswith("path") or entry.snapshot and not snapshots:
+                continue
+            partition, _, rest = entry.value.removeprefix("$").partition(":/")
+            name, _, checksum = rest.partition("#")
+            place = self._mounted(partition)
+            if place is not None:
+                wanted.setdefault(f"{place.rstrip('/')}/{name}", []).append((entry, checksum.lower()))
+            if place != self.esp and not entry.snapshot:
                 result.elsewhere = True
+                result.unchecked = result.unchecked or place is None
         with ThreadPoolExecutor(4) as pool:
             seen = dict(zip(wanted, pool.map(self.look_into, wanted)))
         for path, uses in wanted.items():
@@ -1709,10 +1735,11 @@ class MenuChange:
                         self.memory.expect(self.path, (Conf(self.now.header, now.entries) if now.rest == self.now.rest
                                                        else now.with_look(self.now.look)).data)
             self.memory.put_back(fat=True)
+            fits = self.files.enroll_again()  # enrolling may have been turned on while the splash was being built
             with contextlib.suppress(OSError):
                 self.sys.sync(self.esp)
             self.guards.still_mounted(self.esp)
-            return not self.memory.changed()
+            return fits and not self.memory.changed()
 
     def finish(self) -> None:
         """After success: what belongs to the old look and is no longer used."""
@@ -1731,7 +1758,7 @@ class MenuChange:
             return "The boot menu looks like this already." if self.themed else "The boot menu does not have a look from Onigiri."
         if self.themed:
             return ("The boot menu has its new look. Some of its entries lead to another partition, which was not checked."
-                    if self.report.elsewhere else "The boot menu has its new look, and all boot files check out.")
+                    if self.report.unchecked else "The boot menu has its new look, and all boot files check out.")
         return ("The look of Onigiri is gone. There was no copy of the old one, so the menu is plain now." if self.lost_original
                 else "The previous look of the boot menu is back.")
 
@@ -1775,6 +1802,7 @@ class SplashChange:
         self.used: set[str] = set()
         self.trial: dict[str, set[str]] = {}
         self.copied: dict[str, list[str]] = {}
+        self.repaired: list[Kernel] = []  # were damaged, and stay as Limine's tool has built them
         self.state = read_state(system)
 
     @property
@@ -1947,7 +1975,8 @@ class SplashChange:
     def _fonts(self) -> set[str]:
         """Newer versions of Plymouth crash without the second font, and then nobody can type the password of an encrypted disk."""
         names = ["Plymouth.ttf"]
-        if any("Plymouth-monospace.ttf" in self.sys.text(f"/usr/lib/initcpio/install/{hook}") for hook in ("plymouth", "sd-plymouth")):
+        hooks = (self.sys.text(f"/usr/lib/initcpio/install/{name}") for name in ("plymouth", "sd-plymouth"))
+        if any("Plymouth-monospace.ttf" in hook for hook in hooks):
             names.append("Plymouth-monospace.ttf")
         return {f"usr/share/fonts/{name}" for name in names}
 
@@ -2149,7 +2178,8 @@ class SplashChange:
 
     def _images_back(self) -> None:
         with self.sys.lock(BOOT_LOCK, PATIENCE, "another boot tool is busy"):
-            for kernel in self.todo:
+            self.repaired = [kernel for kernel in self.todo if self._is_repaired(kernel)]
+            for kernel in self._to_put_back():
                 copies = self.copied[kernel.name]
                 for name in copies:
                     copy, place = f"{self.work}/{kernel.name}/{name}", f"{kernel.folder}/{name}"
@@ -2173,12 +2203,24 @@ class SplashChange:
                         self.sys.remove(f"{path}.old")
                     elif old == self.conf and self.sys.read(f"{path}.old") != self.conf_old:
                         self.sys.put(f"{path}.old", self.conf_old, None)
-            with contextlib.suppress(OSError):
-                if self.files.not_enrolled(self.sys.read(path) or b""):  # its checksum is built into Limine
-                    if not self.sys.run("limine-enroll-config", timeout=120).ok:  # it also signs Limine for Secure Boot
-                        self.trouble = "Limine could not be protected again. Run 'sudo limine-enroll-config'."
+            if not self.files.enroll_again():
+                self.trouble = "Limine could not be protected again. Run 'sudo limine-enroll-config'."
             with contextlib.suppress(OSError):
                 self.sys.sync(self.esp)
+
+    def _is_repaired(self, kernel: Kernel) -> bool:
+        """Damaged before, whole now. Nobody is helped by getting the damaged files back."""
+        if kernel.healthy or not self.sys.is_file(f"{kernel.folder}/initramfs"):
+            return False
+        with contextlib.suppress(OSError):
+            entries = read_entries(self.sys.read(f"{self.esp}/limine.conf") or b"")
+            report = self.files.report(self.sys.read(f"{self.esp}/limine.conf") or b"", snapshots=False, enrolled=False)
+            return (_in_menu(entries, f"/{machine_id(self.sys)}/{kernel.name}/initramfs")
+                    and not any(path.startswith(f"{kernel.folder}/") for path in report.damaged))
+        return False
+
+    def _to_put_back(self) -> list[Kernel]:
+        return [kernel for kernel in self.todo if kernel not in self.repaired]
 
     def _starts_more(self, one: bytes, other: bytes) -> bool:
         """Everything that the other menu file starts, and something else. Never count failures: a file cut off has few, too."""
@@ -2190,7 +2232,7 @@ class SplashChange:
     def _old_menu(self, now: bytes) -> bytes:
         """limine.conf for the old boot images. What others changed meanwhile stays: snapshots, the image of another kernel."""
         fitting = now
-        for kernel in self.todo:
+        for kernel in self._to_put_back():
             for name in self.copied[kernel.name]:
                 place = f"boot():{kernel.folder.removeprefix(self.esp.rstrip('/'))}/{name}".encode()
                 line = re.escape(place) + rb"#[0-9a-fA-F]{128}(?![0-9a-fA-F])"
@@ -2215,9 +2257,10 @@ class SplashChange:
             self.guards.still_mounted(self.esp)
             now = self.sys.read(f"{self.esp}/limine.conf") or b""
             same = all(self.files.look_into(f"{k.folder}/{n}") == self.files.look_into(f"{self.work}/{k.name}/{n}")
-                       for k in self.todo for n in self.copied[k.name])
-            fits = now == self.conf or self._only_snapshots_differ(now) and not self.conf.startswith(now)
-            return same and fits and self.files.report(now).failed == self.report.failed
+                       for k in self._to_put_back() for n in self.copied[k.name])
+            fits = (now == self.conf or self._only_snapshots_differ(now) and not self.conf.startswith(now)
+                    or bool(self.repaired) and self._starts_more(now, self.conf))
+            return same and fits and set(self.files.report(now).failed) <= set(self.report.failed)
         return False
 
     def finish(self) -> None:
@@ -2369,29 +2412,40 @@ class Helper:
     def handle(self, command: str, argument: str = "", raw: bytes = b"") -> dict[str, Any]:
         """Always an answer, never an exception."""
         reply = self._answer(command, argument, raw)
-        if reply.get("safe_to_restart", True) and command not in (("status", "list", "backup") if reply["ok"] else ("status", "list")):
+        only_looks = ("status", "list", "backup") if reply["ok"] else ("status", "list")
+        if reply.get("safe_to_restart", True) and command not in only_looks:
             self._look_again(reply)
         return reply
 
     def _look_again(self, reply: dict[str, Any]) -> None:
         """Done, or nothing was changed. But does the computer start? The damage may be older, or out of reach."""
         guards = Guards(self.sys)
-        with contextlib.suppress(Refused, OSError):
+        with contextlib.suppress(Refused):
             guards.snapshot()
-            esp = guards.esp()
-            files, conf = BootFiles(self.sys, esp), self.sys.read(f"{esp}/limine.conf") or b""
-            report = files.report(conf, snapshots=False)
-            if not report.failed:
-                return
-            kernels = f"{esp.rstrip('/')}/{machine_id(self.sys)}/"
-            if report.good and not files.not_enrolled(conf) and not any(path.startswith(kernels) for path in report.damaged):
-                why = f"An entry of the boot menu does not work: {report.failed[0]}."  # none of this system's kernels
-            else:
-                why = f"Do not restart yet, a boot file is damaged. {report.failed[0]}"
+            try:
+                esp = guards.esp()
+                self._look_at(esp, reply)
+            except Refused as error:
+                if not error.safe:
+                    reply["safe_to_restart"] = False
+                    reply["hint"] = f"{reply.get('hint', '')} {error.message[0].upper()}{error.message[1:]}. {error.hint}".strip()
+            except OSError as error:
                 reply["safe_to_restart"] = False
-                reply["hint"] = f"{reply.get('hint', '')} {why}".strip()
-            if reply["ok"]:
-                reply["warnings"] = [*reply.get("warnings", ()), why]
+                reply["hint"] = f"{reply.get('hint', '')} Do not restart yet, the boot files cannot be read: {error}.".strip()
+
+    def _look_at(self, esp: str, reply: dict[str, Any]) -> None:
+        files, conf = BootFiles(self.sys, esp), self.sys.read(f"{esp}/limine.conf") or b""
+        report = files.report(conf, snapshots=False)
+        if not report.failed:
+            return
+        if report.good and not files.not_enrolled(conf) and not any(f"/{machine_id(self.sys)}/" in p for p in report.damaged):
+            why = f"An entry of the boot menu does not work: {report.failed[0]}."  # none of this system's kernels
+        else:
+            why = f"Do not restart yet, a boot file is damaged. {report.failed[0]}"
+            reply["safe_to_restart"] = False
+            reply["hint"] = f"{reply.get('hint', '')} {why}".strip()
+        if reply["ok"]:
+            reply["warnings"] = [*reply.get("warnings", ()), why]
 
     def _answer(self, command: str, argument: str, raw: bytes) -> dict[str, Any]:
         try:

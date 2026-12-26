@@ -1254,7 +1254,7 @@ class Life:
         if reply.get("safe_to_restart", command != "backup"):
             assert len(self.alive()) == 2, "that is not safe"
             assert self.header().rest == rest
-            if not reply["ok"] and kind not in ("write", "disk", "snapshot"):
+            if not reply["ok"] and len(alive) == 2 and kind not in ("write", "disk", "snapshot"):  # what was repaired stays
                 after = m.everything()
                 assert not {k for k in after.keys() | before.keys() if after.get(k) != before.get(k)
                             and (k in after or not re.search("onigiri-(new|copy|boot)|onigiri.new|/changing", k))}
@@ -1370,8 +1370,8 @@ REASONS = {
     "full disk": (lambda m: setattr(m, "space", 5 * h.MB), "not enough room"),
 }
 MENU_ONLY = {"measured"}
-NOT_SAFE = {"pacman", "enrolled checksum", "binary config", "utf-16 config", "no config", "no entries", "only snapshots",
-            "damaged image", "empty image", "missing kernel", "kernel without drivers"}
+NOT_SAFE = {"pacman", "linked config", "enrolled checksum", "binary config", "utf-16 config", "no config", "no entries",
+            "only snapshots", "damaged image", "empty image", "missing kernel", "kernel without drivers"}
 SPLASH_REASONS = {
     "low battery": (low_battery, "battery"),
     "no plymouth": (lambda m: m.at("/usr/bin/plymouthd").unlink(), "Plymouth is not installed"),
@@ -1599,6 +1599,65 @@ def test_without_a_boot_id_nothing_counts_as_a_restart(machine):
     good(machine, "install", BOTH)
     machine.at("/proc/sys/kernel/random/boot_id").unlink()
     assert "come last" in ask(machine, "install", {"all_kernels": True})["error"]
+
+
+def test_enrolling_that_is_turned_on_during_the_build_does_not_outlive_the_way_back(machine):
+    def meanwhile(number, argv):
+        if argv[0] == "limine-mkinitcpio":
+            write(machine.root, *ENROLLING)
+            return broken_after(machine, argv)
+
+    machine.on_run = meanwhile
+    reply = ask(machine, "install", BOTH)
+    assert not reply["ok"] and reply["safe_to_restart"] and machine.starts(MAIN) and "tea house" in conf_of(machine)
+
+
+def test_an_image_that_was_repaired_stays_repaired(machine):
+    good(machine, "install", BOTH)
+    write(machine.root, f"{FOLDER}/{MAIN}/initramfs", b"half")
+
+    def stop(number, argv):
+        if argv[0] == "limine-mkinitcpio":
+            done = machine.tool(argv)
+            machine.stopped = "SIGINT"
+            return done
+
+    machine.on_run = stop
+    reply = ask(machine, "undo")
+    assert not reply["ok"] and machine.starts(MAIN) and machine.starts(LTS) and reply["safe_to_restart"], reply
+
+
+def test_without_a_menu_file_nothing_is_safe(machine):
+    good(machine, "install", BOTH)
+    machine.at("/boot/limine.conf").unlink()
+    low_battery(machine)
+    reply = ask(machine, "undo", {"parts": ["splash"]})
+    assert not reply["ok"] and "battery" in reply["error"] and reply["safe_to_restart"] is False, reply
+
+
+def test_a_menu_file_that_cannot_be_read_is_not_safe(machine):
+    good(machine, "install", BOTH)
+    low_battery(machine)
+    machine.at("/boot/limine.conf").chmod(0)
+    reply = ask(machine, "undo", {"parts": ["splash"]})
+    machine.at("/boot/limine.conf").chmod(0o644)
+    assert not reply["ok"] and reply["safe_to_restart"] is False, reply
+
+
+def test_a_damaged_image_on_another_partition_is_noticed(machine):
+    """The menu lies on /boot here, the kernels on /kernels. Limine's tools then write uuid(...) paths."""
+    partition, other = "22222222-2222-3333-4444-555555555555", machine.at("/kernels")
+    other.mkdir()
+    machine.at(FOLDER).rename(other / MACHINE)
+    machine.at(FOLDER).mkdir()
+    write(machine.root, "/boot/limine.conf", conf_of(machine).replace("boot():", f"uuid({partition}):"))
+    machine.tool_findmnt = lambda *args: "/kernels\n" if args[-1] == f"PARTUUID={partition}" else ""
+    assert good(machine, "status")["damaged"] == []
+    assert "all boot files check out" in good(machine, "install", {"menu": menu()})["message"]
+    write(other, f"{MACHINE}/{MAIN}/initramfs", b"half")
+    assert "does not match its checksum" in good(machine, "status")["damaged"][0]
+    for command, request in (("install", {"splash": splash()}), ("undo", None)):
+        assert ask(machine, command, request)["safe_to_restart"] is False, command
 
 
 def test_windows_on_another_disk_is_no_reason_to_doubt_the_rest(machine):
