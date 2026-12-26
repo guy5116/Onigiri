@@ -183,6 +183,11 @@ def test_unusual_files_come_back_exactly(ctx, folder, text):
     assert left.rstrip(b"\r\n") == text.encode().rstrip(b"\r\n")
 
 
+def complaints(theme, stage):
+    """What the target finds wrong, apart from niri itself not being here."""
+    return [p for p in target.check(theme, stage) if "niri is not installed" not in p.message]
+
+
 def test_symlinked_config(ctx, folder, home):
     """Dotfiles in a repository: the real file gets the include, onigiri.kdl lands where niri looks for it."""
     real = home / "dotfiles/niri.kdl"
@@ -191,7 +196,7 @@ def test_symlinked_config(ctx, folder, home):
     (folder / "config.kdl").symlink_to(real)
     stage = render(ctx, themed())
     assert {c.path for c in stage.file_changes()} == {folder / "config.kdl", folder / "onigiri.kdl"}
-    assert target.check(themed(), stage) == []
+    assert complaints(themed(), stage) == []
 
 
 def test_an_include_you_wrote_yourself_is_respected(ctx, folder):
@@ -200,7 +205,7 @@ def test_an_include_you_wrote_yourself_is_respected(ctx, folder):
     stage = apply(ctx, themed())
     assert ">>>" not in config.read_text()
     assert stage.notes == []
-    assert target.check(themed(), stage) == []
+    assert complaints(themed(), stage) == []
     stage = render(ctx, themed("[cursor]\nsize=32\n"))
     assert any("sets cursor after the Onigiri include (line 2)" in n for n in stage.notes)
     stage = Stage(ctx)

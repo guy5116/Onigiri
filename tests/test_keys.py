@@ -43,6 +43,10 @@ def by_combo(binds):
 
 
 # ---- combinations
+needs_key_names = pytest.mark.skipif(not keys._xkb(), reason="libxkbcommon is not installed")
+
+
+@needs_key_names
 @pytest.mark.parametrize("typed, tidy", [
     ("Mod+Shift+Return", "Mod+Shift+Return"), ("shift+MOD+return", "Mod+Shift+Return"),
     (" Ctrl + alt+Delete ", "Ctrl+Alt+Delete"), ("Win+q", "Super+Q"), ("Control+Mod5+e", "Ctrl+ISO_Level3_Shift+E"),
@@ -68,6 +72,7 @@ def test_check_combo_refuses(bad):
         check_combo(bad)
 
 
+@needs_key_names
 def test_normalize_combo():
     same = ["Mod+Shift+q", "Super+Shift+Q", "shift+win+Q", "Shift + Mod + q", "Mod+Super+Shift+Q"]
     assert {normalize_combo(c) for c in same} == {"Mod+Shift+Q"}

@@ -265,6 +265,7 @@ def test_tide_keeps_your_style(ctx):
     assert tide(ctx, "pwd_bg_color") == tide(ctx, "git_bg_color") != ["normal"]
 
 
+@needs("fish")
 def test_tide_layout_comes_and_goes(ctx):
     tide_set(ctx, **RAINBOW)
     before = dict(ctx.providers["fish"].values)
@@ -284,6 +285,7 @@ def test_tide_layout_comes_and_goes(ctx):
     assert after == before
 
 
+@needs("fish")
 def test_tide_respects_what_you_changed_since(ctx):
     tide_set(ctx, **RAINBOW)
     apply(ctx, "tide", make(extra='[prompt]\ncharacter="λ"\n'))
