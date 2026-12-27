@@ -17,7 +17,7 @@ One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited 
 | ✅ | Repairs after two reviews: engine, themes, window, imports | done, about 2670 tests |
 | ✅ | Boot menu and splash | installs, starts and goes back in virtual machines, also with an encrypted disk and a stuck splash. **Read [RECOVERY.md](docs/RECOVERY.md) before you install it** |
 | ✅ | Acceptance test: this page followed word for word on a fresh desktop | done, 13 faults found and repaired |
-| 🔧 | First try on a real computer | begun: installed, and the look from before is backed up. Going back was rehearsed on a copy of the real configs, no theme is applied yet |
+| 🔧 | First try on a real computer | going well: on a laptop, a theme was applied and taken back three times, and afterwards every config was as in the backup from before. Still to do: keeping a theme for daily use, and the boot menu and splash |
 
 Want to look? `dev/sandbox gui` opens the window on a throwaway copy of your settings.
 
