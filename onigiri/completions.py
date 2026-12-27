@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 
-THEMES = "(onigiri list --json 2>/dev/null | string match -rg '\"slug\": \"([a-z0-9_-]+)\"')"
+# What there is right now. As functions, because a command line inside of `complete` would need its quotes escaped twice
+FISH_LISTS = {"__onigiri_themes": ("list --json", "slug"), "__onigiri_backups": ("backup list --json", "id")}
+THEMES, BACKUPS = (f" -a '({name})'" for name in FISH_LISTS)
 
 
 def _subcommands(parser: argparse.ArgumentParser) -> dict[str, tuple[argparse.ArgumentParser, str]]:
@@ -30,6 +32,10 @@ def _fish(parser: argparse.ArgumentParser) -> Iterator[str]:
     commands = _subcommands(parser)
     names = " ".join(commands)
     yield "# onigiri completions for fish"
+    for name, (command, key) in FISH_LISTS.items():
+        yield f"function {name}"
+        yield f"    onigiri {command} 2>/dev/null | string match -rg '\"{key}\": \"([a-zA-Z0-9_-]+)\"'"
+        yield "end"
     yield "complete -c onigiri -f"
     top = f"not __fish_seen_subcommand_from {names}"
     for name, (sub, help) in commands.items():
@@ -51,13 +57,15 @@ def _fish_options(parser: argparse.ArgumentParser, condition: str) -> Iterator[s
             if action.choices:
                 line += f" -a {_quote(' '.join(map(str, action.choices)))}"
             elif action.dest in ("theme", "base"):
-                line += f' -a "{THEMES}"'
+                line += THEMES
             elif action.metavar == "FILE":
                 line += " -F"
         yield line + (f" -d {_quote(action.help)}" if action.help else "")
     for action in parser._actions:
         if not action.option_strings and action.dest == "theme":
-            yield f"complete -c onigiri -n '{condition}' -a \"{THEMES}\""
+            yield f"complete -c onigiri -n '{condition}'{THEMES}"
+        elif not action.option_strings and action.dest == "id" and "backup" in condition:
+            yield f"complete -c onigiri -n '{condition}'{BACKUPS}"
         elif not action.option_strings and action.dest == "file":
             yield f"complete -c onigiri -n '{condition}' -F"
 

@@ -662,6 +662,12 @@ class KeyStore:
         gone = normalize_combo(combo, mod)
         return {c: a for c, a in self._entries().items() if normalize_combo(c, mod) != gone}
 
+    def saved(self, combo: str) -> tuple[str, str | None]:
+        """These keys as the file writes them, and what it says about them, checked or not. None: nothing."""
+        mod = _mod(self.ctx)
+        wanted = normalize_combo(combo, mod)
+        return next(((c, a) for c, a in self._entries().items() if normalize_combo(c, mod) == wanted), (combo, None))
+
     def set(self, combo: str, action: str) -> None:
         combo, action = check_combo(combo), check_action(action)
         self._save({**self._without(combo), combo: action})

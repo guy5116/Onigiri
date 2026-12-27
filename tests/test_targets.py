@@ -56,7 +56,9 @@ def case(request, home, ctx, monkeypatch):
 
 
 def snapshot(home):
-    return {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+    """Without the notes of fc-list, which it makes at home where the system has none."""
+    return {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*")
+            if p.is_file() and "/.cache/fontconfig/" not in str(p)}
 
 
 def write(stage):

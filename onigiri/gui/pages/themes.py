@@ -276,7 +276,7 @@ class Sheet(Adw.Dialog):
         self.page, self.window = page, page.window
         dialogs.let_go(self, page.window.jobs, "palette")
         self.preview = Preview(card=True)
-        self.entry = Adw.EntryRow(title="Name", text=name, max_length=60)
+        self.entry = Adw.EntryRow(title="Name", text=name, max_length=60, activates_default=True)
         self.entry.connect("changed", lambda _: self.check())
         self.wrong = dialogs.label("", "error", "caption")
         self.wrong.set_visible(False)

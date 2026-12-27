@@ -42,7 +42,7 @@ def trip(job):
             wrong.append(f"{' '.join(args)}: exit code {done.returncode}\n{done.stderr[-800:]}")
         return done
 
-    run("status")
+    run("eject", "-y")  # if you use a theme, the copy starts with it, and eject could never lead back to that
     clean = tree(box)
     output = run("apply", first)
     one = tree(box)

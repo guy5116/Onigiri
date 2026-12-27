@@ -21,7 +21,7 @@ class Finding:
 
 
 def _engine(ctx: Ctx, engine: Engine) -> Iterator[Finding]:
-    if engine.interrupted():
+    if engine.interrupted() and engine.cut_off():
         yield Finding("bad", "The last change was cut off half way.", "Run: onigiri recover")
     if engine.damaged():
         yield Finding("bad", "Onigiri's own notes (state.json) are damaged, so undo is not possible.",

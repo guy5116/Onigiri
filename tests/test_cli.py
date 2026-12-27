@@ -32,12 +32,12 @@ def mine(ctx, theme):
 
 @pytest.fixture
 def app(home, tmp_path, monkeypatch):
-    """At least one app that can be themed, also on a computer that has none."""
-    program = tmp_path / "programs/btop"
-    program.parent.mkdir()
-    program.write_text("#!/bin/sh\n")
-    program.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{os.environ['PATH']}:{program.parent}")
+    """At least two apps that can be themed, also on a computer that has none. The real ones come first."""
+    (tmp_path / "programs").mkdir()
+    for name in ("btop", "niri"):
+        (tmp_path / "programs" / name).write_text("#!/bin/sh\n")
+        (tmp_path / "programs" / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{os.environ['PATH']}:{tmp_path / 'programs'}")
 
 
 def test_set_get_and_unset(home, capsys, mine):
@@ -307,6 +307,57 @@ def test_completions_parse(home, capsys, shell, tmp_path):
     assert check.returncode == 0, check.stderr
 
 
+def test_fish_completes_themes_and_backups(home, capsys, ctx, mine, tmp_path):
+    """Reading the file is not enough: what it says runs only when somebody types."""
+    import shutil
+
+    if not shutil.which("fish"):
+        pytest.skip("fish is not installed")
+    (tmp_path / "onigiri").write_text(f'#!/bin/sh\nexec "{sys.executable}" -m onigiri "$@"\n')
+    (tmp_path / "onigiri").chmod(0o755)
+    (tmp_path / "onigiri.fish").write_text(run(capsys, "completions", "fish")[1])
+    made = e.Engine(ctx).backup_now("by hand")
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "PYTHONPATH": os.path.dirname(os.path.dirname(cli.__file__))}
+    for typed, wanted in (("onigiri ", "apply"), ("onigiri apply ", "mine"), ("onigiri new x --from ", "mine"),
+                          ("onigiri backup restore ", made.id), ("onigiri boot preview --theme ", "mine")):
+        script = f"source {tmp_path}/onigiri.fish; complete -C '{typed}'"
+        done = subprocess.run(["fish", "--no-config", "-c", script], env=env, capture_output=True, text=True)
+        assert not done.stderr and wanted in [line.split("\t")[0] for line in done.stdout.splitlines()], (typed, done)
+
+
+def test_a_hotkey_says_what_it_replaces_and_the_whole_way_back(home, capsys, mine, app):
+    """Undo gives niri its old file back, but the hotkey would stay saved and return with the next theme."""
+    (home / ".config/niri").mkdir()
+    config = home / ".config/niri/config.kdl"
+    config.write_text("binds {\n    Mod+T { toggle-window-floating; }\n}\n")
+    assert run(capsys, "apply", "mine", "--only", "niri")[0] == 0
+    out = run(capsys, "keys", "set", "Mod+T", 'spawn "kitty"')[1]
+    assert "Instead of: Float the window" in out and "Take it back with: onigiri keys unset Mod+T" in out
+    out = run(capsys, "keys", "set", "Super+T", 'spawn "foot"')[1]
+    assert """Take it back with: onigiri keys set Mod+T 'spawn "kitty"'""" in out
+    out = run(capsys, "keys", "off", "Mod+T")[1]
+    assert """onigiri keys set Super+T 'spawn "foot"'""" in out
+    assert "Take it back with: onigiri keys off Mod+T" in run(capsys, "keys", "unset", "Mod+T")[1]
+    assert "Instead of" not in run(capsys, "keys", "set", "Mod+F12", "close-window")[1]
+    out = run(capsys, "undo")[1]
+    assert "Mod+F12" in out and "onigiri keys unset" in out
+
+
+def test_status_is_only_the_status(home, capsys, mine, app, monkeypatch):
+    assert run(capsys, "apply", "mine")[0] == 0
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
+    code, out, err = run(capsys, "status")
+    assert code == 0 and "In place" in out and not err
+
+
+def test_nothing_was_cut_off_while_another_onigiri_is_at_work(home, capsys, ctx):
+    work = e.Engine(ctx)
+    with work.lock():
+        work._journal.write_text("{}")
+        assert work.interrupted() and "cut off" not in run(capsys, "status")[1] + run(capsys, "doctor")[1]
+    assert "cut off" in run(capsys, "status")[1] and "cut off" in run(capsys, "doctor")[1]
+
+
 def test_a_hotkey_that_cannot_be_applied_yet_is_saved(home, capsys, ctx, mine, monkeypatch):
     """The message must not say that nothing has changed and leave it at that."""
     monkeypatch.setattr(cli, "_apply", lambda *_: (_ for _ in ()).throw(e.ApplyError("nothing was changed", "Look at line 3.")))
@@ -356,6 +407,17 @@ def test_boot_status_says_whether_to_restart(home, capsys, helper, monkeypatch, 
     assert "--full" in run(capsys, "boot", "status")[1], "without it nobody has looked at the boot files"
     monkeypatch.setattr("onigiri.boot.client.Boot.helper_problem", lambda self: "The boot helper is not installed.")
     assert "--full" not in run(capsys, "boot", "status")[1], "that cannot work yet"
+
+
+@pytest.mark.parametrize("args", [("install", "--theme", "mine"), ("install", "--all-kernels"), ("undo",),
+                                  ("restore", "20260101-120000")])
+def test_nobody_is_asked_to_go_on_without_the_helper(home, capsys, helper, monkeypatch, mine, args):
+    monkeypatch.delenv("ONIGIRI_SANDBOX", raising=False)
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: pytest.fail("started something"))
+    monkeypatch.setattr("onigiri.boot.client.Boot.helper_problem", lambda self: "Install it with: this")
+    monkeypatch.setattr(cli, "confirm", lambda *a: pytest.fail("asked"))
+    code, said, err = run(capsys, "boot", *args)
+    assert code == 1 and "small helper" in err and "Install it with: this" in err and "This changes" not in said
 
 
 def test_boot_commands_say_what_comes_next(home, capsys, helper, mine):

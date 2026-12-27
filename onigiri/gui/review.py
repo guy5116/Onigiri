@@ -93,6 +93,8 @@ class Review(Adw.Dialog):
         self.plan: Plan | None = None
         self._applying = False
         self._scrolled = 0.0
+        self._pressed = ""  # the app whose switch was used last
+        self._switch: Gtk.Switch | None = None
         self._stack = Gtk.Stack(vexpand=True)
         self._stack.add_named(self._wait(), "wait")
         self.button = dialogs.button("Apply", "", "", self.apply, "suggested-action", "pill")
@@ -134,7 +136,7 @@ class Review(Adw.Dialog):
         self.window.show_error(error, "This theme cannot be applied")
 
     def show_plan(self, plan: Plan) -> None:
-        self.plan = plan
+        self.plan, self._switch = plan, None
         page = self._page(plan)
         old = self._stack.get_child_by_name("plan")
         if old:
@@ -146,6 +148,8 @@ class Review(Adw.Dialog):
             GLib.idle_add(lambda: page.get_vadjustment().set_value(self._scrolled) and False)
         nothing = plan.empty and not plan.fatal
         self.button.set_sensitive(not plan.fatal)
+        # The keyboard goes on where it was. At first that is Apply: the list above can be longer than anybody wants to Tab
+        (self._switch or self.button).grab_focus()
         self.button.set_label("Apply" if not nothing else "Close" if self._done(plan) else "Use this theme")
         self._safe.set_label("Leave out the apps with a problem, or fix it first." if plan.fatal else
                              "" if nothing else "Your configs are backed up first. You can undo this with one click.")
@@ -221,6 +225,8 @@ class Review(Adw.Dialog):
         switch.connect("notify::active", lambda s, _: self.leave_out(target.id, not s.get_active()))
         if self.only is None:
             made.add_suffix(switch)
+            if target.id == self._pressed:
+                self._switch = switch
 
         def shared(change: FileChange) -> str:
             others = [t.name for t in plan.owners.get(str(change.path), ()) if t is not target]
@@ -266,6 +272,7 @@ class Review(Adw.Dialog):
             self.left_out[target] = next(t for t in _targets() if t.id == target)
         else:
             self.left_out.pop(target, None)
+        self._pressed = target
         self.make_plan()
 
     # ---- doing it

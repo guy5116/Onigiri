@@ -166,14 +166,18 @@ class Boot:
             raise _not_started(f"{id!r} is not the name of a boot backup", "See: onigiri boot list")
         return self._call("restore", id)
 
+    def need_helper(self) -> None:
+        """Without it nothing can be changed, and nobody should be asked whether to go on."""
+        problem = None if self.ctx.sandbox else self.helper_problem()
+        if problem:
+            raise _not_started("the boot menu and splash need a small helper that runs as root", problem)
+
     def _call(self, action: str, *args: str, request: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self.ctx.sandbox:  # nothing here may ever reach the real boot partition
             self.ctx.runner.log.append(("pkexec", str(HELPER), action, *args))
             return {"ok": True, "sandbox": True, "backup": "sandbox", "backups": [], "warnings": [],
                     "message": f"Sandbox: the helper would have been asked to {action}. Nothing was changed."}
-        problem = self.helper_problem()
-        if problem:
-            raise _not_started("the boot menu and splash need a small helper that runs as root", problem)
+        self.need_helper()
         pkexec = self.ctx.runner.which("pkexec")
         if not pkexec:
             raise _not_started("pkexec is not installed, so nobody can ask for your password", "Install polkit.")

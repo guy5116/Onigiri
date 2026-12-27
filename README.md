@@ -6,16 +6,17 @@ One theme for your whole [niri](https://github.com/YaLTeR/niri) desktop, edited 
 
 ## Progress
 
-**Being built, not ready for daily use.** Updated on 26 December 2026.
+**Finished and tested in virtual machines, not yet tried on a real computer.** Updated on 26 December 2026.
 
 | | Part | Where it stands |
 | --- | --- | --- |
 | ✅ | Engine: preview, apply, undo, backups at any time | works on a real niri desktop in a virtual machine |
 | ✅ | Terminal commands | work there too |
-| ✅ | Window: themes, colours, hotkeys, boot, backups | built, see the pictures |
+| ✅ | Window: themes, colours, hotkeys, boot, backups | works there too, with the mouse or with the keyboard alone |
 | ✅ | 13 themes, about 40 programs | done |
-| ✅ | Repairs after two reviews: engine, themes, window, imports | done, about 2660 tests |
-| 🔧 | Boot menu and splash | installs, starts and goes back in virtual machines, also with an encrypted disk and a stuck splash. One short check of the last repairs is left. **Do not install this part yet** |
+| ✅ | Repairs after two reviews: engine, themes, window, imports | done, about 2670 tests |
+| ✅ | Boot menu and splash | installs, starts and goes back in virtual machines, also with an encrypted disk and a stuck splash. **Read [RECOVERY.md](docs/RECOVERY.md) before you install it** |
+| ✅ | Acceptance test: this page followed word for word on a fresh desktop | done, 13 faults found and repaired |
 | ⬜ | First try on a real computer | not begun |
 
 Want to look? `dev/sandbox gui` opens the window on a throwaway copy of your settings.
@@ -53,11 +54,13 @@ onigiri undo
 Make it yours:
 
 ```sh
-onigiri new evening --image ~/Pictures/wall.png    # colours from a picture, always readable
-onigiri set accent=#e46767 niri.border_width=3     # change the theme you use
-onigiri settings                                   # everything a theme can say
-onigiri keys set Mod+T 'spawn "kitty"'             # change a hotkey
-onigiri keys                                       # all hotkeys, your own marked with *
+onigiri new evening --image ~/Pictures/wall.png           # colours from a picture, always readable
+onigiri apply evening
+onigiri set accent=#e46767 niri.border_width=3 --apply    # change the theme you use, and your desktop with it
+onigiri settings                                          # everything a theme can say
+onigiri keys set Mod+T 'spawn "kitty"'                    # change a hotkey, for all themes
+onigiri keys unset Mod+T                                  # what your niri config says is back
+onigiri keys                                              # all hotkeys, your own marked with *
 ```
 
 The window does the same things and shows the result while you edit. Before anything changes, you see what it will be, app by app
@@ -140,7 +143,7 @@ new splash until you have seen it work. Read [docs/BOOT.md](docs/BOOT.md) for ho
 
 ```sh
 onigiri export evening            # evening.onigiri, with its wallpaper
-onigiri import evening.onigiri
+onigiri import evening.onigiri    # on the other computer, or here with --name for a second one
 ```
 
 Paths, texts with your user name and the picture's metadata are left out. The names of the theme and of its author stay as you

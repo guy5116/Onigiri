@@ -239,8 +239,14 @@ class ColorButton(Gtk.MenuButton):
         if not self.get_popover():
             self.set_popover(Gtk.Popover())
             self.get_popover().connect("closed", self._closed)
+            self.get_popover().connect_after("map", self._opened)
         self.editor = ColorEditor(self.color, self._picked, self.palette(), self.against())
         self.get_popover().set_child(self.editor)
+
+    def _opened(self, _: Gtk.Popover) -> None:
+        """By itself a popover does this only the first time, and later what is typed would go nowhere."""
+        if self.editor:
+            self.editor.entry.grab_focus()
 
     def _closed(self, popover: Gtk.Popover) -> None:
         editor, self.editor = self.editor, None

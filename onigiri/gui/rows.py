@@ -292,6 +292,7 @@ class SettingRow(Adw.PreferencesRow):
         self.set_child(box)
         if isinstance(self.control, TextControl):
             words.set_hexpand(False)
+        self.connect("activate", lambda _: self._enter())
         self.refresh()
 
     @property
@@ -366,6 +367,12 @@ class SettingRow(Adw.PreferencesRow):
             self._opened = True
             self.refresh()
         self.control.begin()
+
+    def _enter(self) -> None:
+        """Enter, while the row itself has the focus. A click beside the button does nothing, so it is no use for the mouse."""
+        aim = self._change if self._change.get_visible() else self.control.widget
+        if not (isinstance(aim, (Gtk.Button, Gtk.MenuButton, Gtk.Switch, Gtk.DropDown)) and aim.activate()):
+            aim.child_focus(Gtk.DirectionType.TAB_FORWARD)
 
     def reset(self) -> None:
         self._opened = False

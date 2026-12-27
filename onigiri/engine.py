@@ -636,6 +636,16 @@ class Engine:
     def interrupted(self) -> bool:
         return self._journal.exists()
 
+    def cut_off(self) -> bool:
+        """The same, for telling people: while another Onigiri is still at work, nothing was cut off."""
+        try:
+            with fsio.lock(self.ctx.own_state / "lock", wait=0):
+                return self.interrupted()
+        except ConflictError:
+            return False
+        except OnigiriError:  # a folder that cannot be written
+            return self.interrupted()
+
     def recover(self) -> str:
         """Finish putting back a change that was cut off (crash, power loss). The caller holds the lock."""
         stored = self._stored()

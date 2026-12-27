@@ -62,7 +62,12 @@ small files that limit how long systemd waits for a stuck splash. Then Limine's 
 5. **Check.** Every file that an entry points to has to be there and match its checksum. The new boot image has to contain what the
    old one and the trial had.
 6. **Back, if anything is wrong.** An error, a full disk, Ctrl+C, a closed terminal: the old files return, byte for byte, and you
-   are told whether it is safe to restart. (If Onigiri's own window is ended meanwhile, the change is finished instead.) If something could not be put back, the answer says so and keeps the copies.
+   are told whether it is safe to restart. (If Onigiri's own window is ended meanwhile, the change is finished instead.) If something
+   could not be put back, the answer says so and keeps the copies.
+
+Your desktop asks for the password, or if it has no program for that, the terminal does. There, answer the question or press Ctrl+C.
+Do not put it aside with Ctrl+Z: Onigiri stands still until you come back with `fg`, and the password can then be read while you
+type it. That is so with every program that uses `pkexec`.
 
 ## What could still go wrong
 

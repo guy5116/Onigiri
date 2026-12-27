@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import json
 import os
@@ -21,6 +22,7 @@ from onigiri.stage import count, visible
 if TYPE_CHECKING:
     from onigiri.backup import Backup, Backups
     from onigiri.engine import Engine, Outcome
+    from onigiri.keys import Bind
     from onigiri.stage import SettingChange
     from onigiri.theme import Theme
 
@@ -127,7 +129,7 @@ def progress(message: str) -> None:
         note(out.dim(f"  {message}"))
 
 
-def engine(ctx: Ctx) -> Engine:
+def engine(ctx: Ctx, progress: Callable[[str], None] | None = progress) -> Engine:
     from onigiri.engine import Engine
 
     return Engine(ctx, progress)
@@ -404,7 +406,7 @@ def _setting(change: SettingChange) -> str:
     return f"{change.provider}: {line(change.key)}: {before} → {after}"
 
 
-def _apply(ctx: Ctx, theme: Theme, args: argparse.Namespace) -> int:
+def _apply(ctx: Ctx, theme: Theme, args: argparse.Namespace, back: str = "onigiri undo") -> int:
     only, skip = names(getattr(args, "only", None)), names(getattr(args, "skip", None)) or []
     work = engine(ctx)
     plan = work.plan(theme, only, skip)
@@ -431,7 +433,7 @@ def _apply(ctx: Ctx, theme: Theme, args: argparse.Namespace) -> int:
     say(out.good("✓ ") + f"{out.bold(clean(theme.name))} applied: {_changes(outcome.files, outcome.settings)}, "
         f"{count(len(plan.targets), 'app')} checked.")
     _report(outcome)
-    say(out.dim("  Take it back with: onigiri undo"))
+    say(out.dim(f"  Take it back with: {visible(back)}"))
     return 0
 
 
@@ -441,7 +443,22 @@ def cmd_apply(ctx: Ctx, args: argparse.Namespace) -> int:
 
 def cmd_undo(ctx: Ctx, args: argparse.Namespace) -> int:
     outcome = engine(ctx).undo(force=args.force)
-    return _went_back(outcome, f"Undone: {_changes(outcome.files, outcome.settings)} went back.")
+    code = _went_back(outcome, f"Undone: {_changes(outcome.files, outcome.settings)} went back.")
+    _hotkeys_stay(ctx)
+    return code
+
+
+def _hotkeys_stay(ctx: Ctx) -> None:
+    """They belong to you and not to a theme, so undo leaves them saved. Better said than found out with the next theme."""
+    from onigiri import keys
+    from onigiri.gui import hotkeys
+
+    with contextlib.suppress(OnigiriError, OSError):
+        mine, slug = keys.KeyStore(ctx).load(), engine(ctx).state()["theme"]
+        if mine and hotkeys.waiting(ctx, library(ctx).load(slug) if slug else None):
+            some = ", ".join([*mine][:4]) + (", …" if len(mine) > 4 else "")
+            say(out.dim(f"  Your own hotkeys stay saved, and the next apply brings them back: {visible(some)}. "
+                        "To forget one: onigiri keys unset <keys>"))
 
 
 def cmd_eject(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -470,9 +487,9 @@ def cmd_targets(ctx: Ctx, args: argparse.Namespace) -> int:
 def cmd_status(ctx: Ctx, args: argparse.Namespace) -> int:
     from onigiri.targets import all_targets
 
-    work = engine(ctx)
+    work = engine(ctx, None)
     state = work.state()
-    if work.interrupted():
+    if work.interrupted() and work.cut_off():
         say(out.warn("! The last change was cut off. Run `onigiri recover` to put things back."))
     if work.damaged():
         say(out.warn("! Onigiri's own notes are damaged, so undo is not possible. "
@@ -514,7 +531,7 @@ def cmd_recover(ctx: Ctx, args: argparse.Namespace) -> int:
 def cmd_keys(ctx: Ctx, args: argparse.Namespace) -> int:
     from onigiri import keys
 
-    store = keys.KeyStore(ctx)
+    store, back = keys.KeyStore(ctx), "onigiri undo"
     slug = args.theme or engine(ctx).state()["theme"]
     theme = library(ctx).load(slug) if slug else None
     if args.action == "list":
@@ -530,14 +547,19 @@ def cmd_keys(ctx: Ctx, args: argparse.Namespace) -> int:
         for warning in keys.warnings(ctx, binds):
             note(out.warn(f"! {visible(warning)}"))
         return 0
+    if not args.theme:
+        back = _keys_back(*store.saved(args.combo))
     if args.action == "set":
         combo, action = keys.check_combo(args.combo), keys.check_action(args.bind)
+        before = _bound(ctx, theme, combo)
         if args.theme:
             assert theme
             library(ctx).save(theme.with_values({"keys.binds": {**(theme.get("keys.binds") or {}), combo: action}}))
         else:
             store.set(combo, action)
         say(f"{combo} → {visible(action)}")
+        if before and before.action != action:
+            say(out.dim(f"  Instead of: {visible(before.title)}"))
     elif args.action == "off":
         store.disable(keys.check_combo(args.combo))
         say(f"{args.combo} is off")
@@ -548,12 +570,32 @@ def cmd_keys(ctx: Ctx, args: argparse.Namespace) -> int:
     if slug:
         args.only, args.skip, args.dry_run, args.short = "niri", None, False, False
         try:
-            return _apply(ctx, library(ctx).load(slug), args)
+            return _apply(ctx, library(ctx).load(slug), args, back)
         except OnigiriError as error:
             error.hint = f"{error.hint} The hotkey itself is saved, and takes effect with the next `onigiri apply`.".strip()
             raise
     say(out.dim("It takes effect with the next `onigiri apply <theme>`."))
     return 0
+
+
+def _bound(ctx: Ctx, theme: Theme | None, combo: str) -> Bind | None:
+    """What these keys do now, as far as that can be read."""
+    from onigiri import keys
+
+    with contextlib.suppress(OnigiriError):
+        mod = keys.NiriConfig(ctx).mod
+        wanted = keys.normalize_combo(combo, mod)
+        return next((b for b in keys.effective_binds(ctx, theme) if keys.normalize_combo(b.combo, mod) == wanted), None)
+    return None
+
+
+def _keys_back(combo: str, action: str | None) -> str:
+    """The command that makes a hotkey what it was. Undo alone would change niri, but the hotkey would stay saved."""
+    from onigiri import keys
+
+    if action is None or action == keys.DISABLED:
+        return f"onigiri keys {'off' if action else 'unset'} {shlex.quote(combo)}"
+    return f"onigiri keys set {shlex.quote(combo)} {shlex.quote(action)}"
 
 
 # ---- backups
@@ -731,10 +773,12 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
             return 0
         what = (f"Bring back the boot {' and '.join(parts)} from before Onigiri?" if args.action == "undo"
                 else f"Restore {args.id}?")
+        boot.need_helper()
         if not confirm(what, args):
             return 1
         return finished(boot.undo(parts) if args.action == "undo" else boot.restore(args.id), "Done.")
     if args.action == "install" and args.all_kernels:
+        boot.need_helper()
         say("This gives your other kernels the splash that the running one already has. "
             "After it, no boot entry has the old splash any more.")
         return finished(boot.install(all_kernels=True), "Done.") if confirm("Go on?", args) else 1
@@ -758,6 +802,7 @@ def cmd_boot(ctx: Ctx, args: argparse.Namespace) -> int:
             frames, fps = boot.preview_splash(theme)
             say(f"{frames[0].parent} ({len(frames)} frames, {fps:g} per second)")
         return 0
+    boot.need_helper()
     request = boot.build(theme, usable)
     if args.action == "check":
         finished(boot.check(request), "All checks passed. Nothing was changed.")

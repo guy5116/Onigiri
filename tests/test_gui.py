@@ -540,6 +540,96 @@ def narrow(d):
     yield lambda: not window._fold.get_child_revealed()
 
 
+def pages_by_keyboard(d):
+    """Half a screen, which is how niri opens windows: whoever picks a page from the list goes on with the keyboard there."""
+    from gi.repository import Gtk
+
+    window = d.window
+    window.set_default_size(620, 700)
+    yield lambda: window.get_width() == 620 and window._split.get_collapsed()
+    for name in ("wallpaper", "colors", "colors", "keys"):  # the same one twice: only the list goes away then
+        window.page.widget.child_focus(Gtk.DirectionType.TAB_FORWARD)
+        window._split.set_show_content(False)
+        yield lambda: window._list.get_mapped() and not window.page.widget.get_mapped()
+        window._lines[name].grab_focus()
+        window._lines[name].activate()
+        yield lambda: window.page.id == name and window.page.widget.get_mapped() and not window._list.get_mapped()
+        yield d.after(0.2)
+        assert window.get_focus().get_mapped(), f"no key arrives any more on the page {name}"
+
+
+def large_letters(d):
+    """A theme can set the font of all windows, also of this one. GTK complains if something does not fit."""
+    window = d.window
+    for entry in PAGES:
+        window.go(entry.id)
+        yield d.idle
+    for size in (13, 15, 18):
+        window.get_settings().set_property("gtk-font-name", f"Sans {size}")
+        for width in (1020, 760):
+            window.set_default_size(width, 700)
+            yield lambda: window.get_width() == width
+            yield d.after(0.1)
+            need = window._split.measure(0, -1)[0]
+            assert need <= width, f"{size} points need {need} of {width} pixels"
+
+
+def half_a_screen(d):
+    """As niri opens it. The list of pages has no room then, but a button says where it is."""
+    from gi.repository import Gtk
+
+    window = d.window
+    assert window._list.get_mapped() and not d.button("Pages")
+    window._lines["windows"].grab_focus()
+    if window._list.find_property("tab-behavior"):
+        assert not window._list.child_focus(Gtk.DirectionType.TAB_FORWARD), "Tab leads out of the list, not through all of it"
+    for entry in PAGES:
+        window.go(entry.id)
+        yield d.idle
+    for width in (930, 620, 360):
+        window.set_default_size(width, 700)
+        yield lambda: window.get_width() == width and window._split.get_collapsed() and window._to_pages.get_mapped()
+        assert (d.button("Pages") is None) == (width == 360), "the word goes only where there is no room for it"
+        window._to_pages.emit("clicked")
+        yield window._list.get_mapped
+        window.go("colors")
+        yield window._to_pages.get_mapped
+
+
+def review_by_keyboard(d):
+    """The first Enter applies, and a switch keeps the focus although the list is made anew."""
+    window = d.window
+    window.review()
+    yield d.shows("Ume changes")
+    assert window.get_focus() is d.dialog.button
+    switch = next(w for w in d.widgets(d.dialog) if type(w).__name__ == "Switch" and w.get_tooltip_text() == "Change kitty")
+    switch.grab_focus()
+    switch.activate()
+    yield lambda: d.idle() and d.dialog.button.is_sensitive() and "kitty" in d.dialog.left_out
+    yield d.shows("Left out this time")
+    again = window.get_focus()
+    assert type(again).__name__ == "Switch" and again.get_tooltip_text() == "Change kitty" and not again.get_active()
+
+
+def rows_by_keyboard(d):
+    """Enter on a setting does what a click on its button does, and a colour can be typed at once, every time."""
+    window = d.window
+    window.go("colors")
+    yield d.idle
+    row = next(row for row in window.page.rows if row.field.key == "colors.accent")
+    for color in ("#c0ffee", "#ffee00"):
+        row.grab_focus()
+        row.activate()
+        yield lambda: row.control.widget.get_active() and row.control.widget.editor.get_mapped()
+        yield d.after(0.2)
+        entry = row.control.widget.editor.entry
+        assert window.get_focus().is_ancestor(entry), "what is typed goes nowhere"
+        entry.set_text(color)
+        row.control.widget.popdown()
+        yield lambda: not row.control.widget.get_active()
+        assert window.editor.get("colors.accent") == color
+
+
 def editing(d):
     """What is typed counts at once, what is wrong is explained, and what changes nothing at the moment is grey."""
     from gi.repository import Gtk
@@ -883,7 +973,7 @@ def themes(d):
     window.editor.set_many({"niri.gaps": 7, "niri.border_active": "#ff0000", "terminal.cursor": "#00ff00"})
     window.editor.save()
     dialog._keep.set_active(True)
-    d.press("Create theme", dialog)
+    dialog.entry.get_delegate().emit("activate")  # Enter
     yield lambda: d.closed() and d.idle() and window.editor.theme.name == "Evening"
     assert window.editor.theme.wallpaper().is_file()
     assert window.editor.get("niri.gaps") == 7 and not window.editor.is_set("niri.border_active")
@@ -1366,7 +1456,8 @@ def mishaps(d):
     assert "notes are damaged" in window._banner.get_title() and window._banner.get_revealed()
 
 
-SCENARIOS = {f.__name__: f for f in (every_page, narrow, editing, closing, memory, apply_and_undo, undo_after_your_own_edit,
+SCENARIOS = {f.__name__: f for f in (every_page, narrow, half_a_screen, large_letters, pages_by_keyboard, rows_by_keyboard,
+                                     review_by_keyboard, editing, closing, memory, apply_and_undo, undo_after_your_own_edit,
                                      undo_in_two_steps, undo_that_cannot_be_finished,
                                      what_was_shown_is_what_is_applied, themes, hotkey_override, backups, boot, somebody_else,
                                      mishaps)}

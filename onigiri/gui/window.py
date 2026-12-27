@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
 from onigiri import __version__
 from onigiri.ctx import Ctx
@@ -136,7 +136,12 @@ class Window(Adw.ApplicationWindow):
         self._views = views
 
     def _header(self) -> Adw.HeaderBar:
-        header = Adw.HeaderBar()
+        header = Adw.HeaderBar(show_back_button=False)  # an arrow alone does not say that there are more pages, and niri opens
+        # windows at half the screen, where the list of them has no room
+        self._to_pages = dialogs.button("Pages", "go-previous-symbolic", "Colours, hotkeys, backups and all others (Alt+←)",
+                                        lambda: self._split.set_show_content(False), "flat")
+        self._to_pages.set_visible(False)
+        header.pack_start(self._to_pages)
         self._title = Adw.WindowTitle(title="")
         header.set_title_widget(self._title)
         self._undo = dialogs.button("", "edit-undo-symbolic", "Undo", self.editor.undo)
@@ -170,6 +175,8 @@ class Window(Adw.ApplicationWindow):
         self._list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self._list.add_css_class("navigation-sidebar")
         self._list.update_property([Gtk.AccessibleProperty.LABEL], ["Pages"])
+        if self._list.find_property("tab-behavior"):  # since GTK 4.18: arrows go through the list, Tab leads out of it
+            self._list.set_tab_behavior(Gtk.ListTabBehavior.ITEM)
         self._lines: dict[str, Gtk.ListBoxRow] = {}
         for entry in PAGES:
             box = Gtk.Box(spacing=12, margin_top=2, margin_bottom=2)
@@ -192,17 +199,35 @@ class Window(Adw.ApplicationWindow):
         line.set_header(Gtk.Separator() if new_part else None)
 
     def _breakpoints(self) -> None:
+        self._points: list[tuple[int, Adw.Breakpoint]] = []
+
         def at_most(width: int, setters: Sequence[tuple[Any, str, Any]]) -> None:
-            point = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f"max-width: {width - 1}px"))
+            point = Adw.Breakpoint.new(self._narrower(width))
             for target, name, value in setters:
                 point.add_setter(target, name, value)
             self.add_breakpoint(point)
+            self._points.append((width, point))
 
-        at_most(WIDE, [(self._split, "collapsed", True)])
-        at_most(SIDE_BY_SIDE, [(self._split, "collapsed", True), (self._views, "layout-name", "above"),
-                               (self._apply, "visible", False), (self._view, "reveal-bottom-bars", True)])
+        narrow = [(self._split, "collapsed", True), (self._to_pages, "visible", True)]
+        at_most(WIDE, narrow[:])
+        narrow += [(self._views, "layout-name", "above"), (self._apply, "visible", False),
+                   (self._view, "reveal-bottom-bars", True)]
+        at_most(SIDE_BY_SIDE, narrow)
+        at_most(460, [*narrow, (self._to_pages.get_child(), "label", "")])
         self._views.connect("notify::layout-name", lambda *_: self._layout_changed())
         self._layout_changed()
+        self.get_settings().connect_object("notify::gtk-font-name", lambda *_: self._letters_changed(), self)
+
+    def _narrower(self, width: int) -> Adw.BreakpointCondition:
+        """Than this many pixels at 11 points. Larger letters need more room for the same words."""
+        font = Pango.FontDescription.from_string(self.get_settings().get_property("gtk-font-name") or "")
+        width = round(width * max(1, font.get_size() / Pango.SCALE / 11))
+        return Adw.BreakpointCondition.new_length(Adw.BreakpointConditionLengthType.MAX_WIDTH, width - 1, Adw.LengthUnit.SP)
+
+    def _letters_changed(self) -> None:
+        """A theme can change the font of all windows while this one is open."""
+        for width, point in self._points:
+            point.set_condition(self._narrower(width))
 
     def _layout_changed(self) -> None:
         above = self._views.get_layout_name() == "above"
@@ -268,7 +293,7 @@ class Window(Adw.ApplicationWindow):
         """Show a page. It is built the first time it is needed."""
         entry = find(name)
         if self._page and self._page.id == entry.id:
-            self._split.set_show_content(True)
+            self._show_page()
             return
         page = self._pages.get(entry.id) or self._make(entry)
         if self._page:
@@ -277,7 +302,7 @@ class Window(Adw.ApplicationWindow):
         self._stack.set_visible_child(page.widget)
         self._content.set_title(entry.title)
         self._list.select_row(self._lines[entry.id])
-        self._split.set_show_content(True)
+        self._show_page()
         self.preview.set_content(page.content)
         if entry.id in self._stale:
             self._stale.discard(entry.id)
@@ -286,6 +311,14 @@ class Window(Adw.ApplicationWindow):
             self._unread.discard(entry.id)
             page.disk_changed()
         page.shown()
+
+    def _show_page(self) -> None:
+        """Away from the list of pages, if that covers the window. The focus then goes to where it was before, which may be on
+        another page: out of sight, and the window would hear no key any more."""
+        self._split.set_show_content(True)
+        focus = self.get_focus()
+        if focus and not focus.get_mapped() and not self._page.widget.child_focus(Gtk.DirectionType.TAB_FORWARD):
+            self.set_focus(None)
 
     def _make(self, entry: Entry) -> Any:
         page = entry.load()(self)
@@ -345,7 +378,7 @@ class Window(Adw.ApplicationWindow):
         self._show_title()
         if self.danger:
             self._warn(self.danger, "Show", lambda: self.go("boot"))
-        elif self.engine.interrupted() and not self.jobs.changing:
+        elif not self.jobs.changing and self.engine.interrupted() and self.engine.cut_off():
             self._warn("The last change was cut off half way.", "Put things back", self.recover)
         elif self.engine.damaged():
             self._warn("Onigiri's own notes are damaged, so undo is not possible. Your backups are fine.", "Backups",

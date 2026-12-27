@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,7 +42,8 @@ def test_install_update_uninstall(tmp_path, name):
 
     run(program, "new", "mine", "--from", "ume")
     run(HERE / "install.sh", "--uninstall")
-    left = [str(p.relative_to(home)) for p in home.rglob("*") if p.is_file() and "/fish/" not in str(p)]
+    others = "/fish/", "/.cache/fontconfig/"  # what fish and fc-list note for themselves
+    left = [str(p.relative_to(home)) for p in home.rglob("*") if p.is_file() and not any(o in str(p) for o in others)]
     assert left == [".config/onigiri/themes/mine/theme.toml"], os.linesep.join(left)
 
 
@@ -63,3 +65,22 @@ def test_uninstall_asks_if_in_doubt_and_leaves_strangers_alone(tmp_path):
     assert run(HERE / "install.sh").returncode == 1 and "-m onigiri" in program.read_text()
     assert run(HERE / "install.sh", "--uninstall").returncode == 0
     assert program.exists() and not app.exists()
+
+
+def test_roundtrip_also_if_a_theme_is_in_use(tmp_path):
+    """It copies your real configs, and whoever tries it most likely uses a theme already."""
+    for name, text in (("kitty/kitty.conf", "font_size 11\n"), ("niri/config.kdl", "binds {\n    Mod+Q { close-window; }\n}\n")):
+        (tmp_path / ".config" / name).parent.mkdir(parents=True)
+        (tmp_path / ".config" / name).write_text(text)
+    niri = tmp_path / "programs/niri"  # for a computer without it, the real one comes first
+    niri.parent.mkdir()
+    niri.write_text("#!/bin/sh\n")
+    niri.chmod(0o755)
+    path = f"{Path(sys.executable).parent}:/usr/bin:/bin:{niri.parent}"
+    env = {"HOME": str(tmp_path), "PATH": path, "ONIGIRI_SANDBOX": "1", "LANG": "C.UTF-8", "PYTHONPATH": str(HERE),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    run = lambda *argv: subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)  # noqa: E731
+    run(sys.executable, "-m", "onigiri", "apply", "ume")
+    assert "onigiri" in (tmp_path / ".config/niri/config.kdl").read_text()
+    done = run(HERE / "dev/roundtrip", "nori")
+    assert done.returncode == 0 and "ok" in done.stdout, done.stdout + done.stderr
